@@ -362,9 +362,13 @@ async fn _inject_network_boundaries(
     }
     task_count.soft = task_count.soft.min(max_tasks as f64);
 
-    // Upon reaching a hash repartition, we need to introduce a network shuffle right above it.
+    // Upon reaching a hash or range repartition, we need to introduce a network shuffle right
+    // above it.
     if let Some(r_exec) = plan.downcast_ref::<RepartitionExec>()
-        && matches!(r_exec.partitioning(), Partitioning::Hash(_, _))
+        && matches!(
+            r_exec.partitioning(),
+            Partitioning::Hash(_, _) | Partitioning::Range(_)
+        )
     {
         let input_stage = LocalStage {
             query_id: nb_ctx.query_id,
@@ -505,8 +509,11 @@ impl InjectNetworkBoundaryContext<'_> {
 
         // Handle network boundaries.
         } else if plan.is_network_boundary() {
+            // Salting only applies to hash shuffles: a range shuffle's consumers must keep the
+            // producer's split points.
             if let Some(shuffle) = plan.downcast_ref::<NetworkShuffleExec>()
                 && matches!(shuffle.mode, ShuffleMode::Direct)
+                && matches!(shuffle.producer_partitioning, Partitioning::Hash(_, _))
             {
                 let consumer_partitions = shuffle.producer_partitioning.partition_count();
                 // now that task_count is the final reconciled consumer count,

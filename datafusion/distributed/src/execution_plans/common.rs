@@ -1,4 +1,4 @@
-use datafusion::common::{Result, ScalarValue, not_impl_err};
+use datafusion::common::{Result, ScalarValue, not_impl_err, plan_err};
 use datafusion::physical_expr::{Partitioning, PhysicalExpr};
 use datafusion::physical_plan::PlanProperties;
 use datafusion::physical_plan::expressions::Literal;
@@ -44,8 +44,17 @@ pub(super) fn scale_partitioning(
         Partitioning::RoundRobinBatch(p) => Ok(Partitioning::RoundRobinBatch(f(*p))),
         Partitioning::Hash(hash, p) => Ok(Partitioning::Hash(hash.clone(), f(*p))),
         Partitioning::UnknownPartitioning(p) => Ok(Partitioning::UnknownPartitioning(f(*p))),
-        Partitioning::Range(_) => not_impl_err!(
-            "scaling up range partitioned data is not supported. See https://github.com/datafusion-contrib/datafusion-distributed/issues/628"
-        ),
+        // A range layout scales by re-cutting its retained samples, so a producer and every
+        // consumer that scale the same layout to the same count agree on the split points.
+        Partitioning::Range(range) => {
+            let target = f(range.partition_count());
+            match range.scale(target) {
+                Some(scaled) => Ok(Partitioning::Range(scaled)),
+                None => plan_err!(
+                    "range partitioning with {} samples cannot be scaled to {target} partitions",
+                    range.samples().len()
+                ),
+            }
+        }
     }
 }
