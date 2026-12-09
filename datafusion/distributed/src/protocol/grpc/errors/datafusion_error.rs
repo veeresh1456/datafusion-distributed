@@ -78,7 +78,7 @@ pub struct ExternalErrorProto {
 impl ExternalErrorProto {
     /// `err` with the first [DataFusionError] in its source chain (`err` included), if any.
     pub fn from_error(err: &(dyn Error + 'static)) -> Option<Self> {
-        let source = std::iter::successors(Some(err), |e| e.source())
+        let source = std::iter::successors(Some(err), |&e| e.source())
             .find_map(|e| e.downcast_ref::<DataFusionError>())?;
         Some(Self {
             message: err.to_string(),
@@ -496,7 +496,7 @@ mod tests {
             let recovered = proto.to_datafusion_err();
             assert_eq!(original.to_string(), recovered.to_string());
             let found =
-                std::iter::successors(Some(&recovered as &dyn Error), |e| e.source()).any(|e| {
+                std::iter::successors(Some(&recovered as &dyn Error), |&e| e.source()).any(|e| {
                     matches!(
                         e.downcast_ref::<DataFusionError>(),
                         Some(DataFusionError::ResourcesExhausted(_))
