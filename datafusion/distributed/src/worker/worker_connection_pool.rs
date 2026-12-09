@@ -73,6 +73,7 @@ impl WorkerConnectionPool {
             stage_id: input_stage.num,
             task_number: target_task,
         };
+        let producer_tasks = self.lazy_stream_groups.len();
         let bdr = || MetricBuilder::new(&self.metrics);
         let output_bytes = bdr().output_bytes(target_partition);
         let output_rows = bdr().output_rows(target_partition);
@@ -111,6 +112,7 @@ impl WorkerConnectionPool {
                     target_partition_start: target_partitions.start,
                     target_partition_end: target_partitions.end,
                     producer_head,
+                    producer_tasks,
                 };
                 let mut client = match LocalWorkerContext::from_ctx(&ctx) {
                     Some(lw) if lw.self_url == target_url => {

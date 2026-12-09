@@ -275,6 +275,7 @@ async fn decode_execute_task_request(
         producer_head: decode_producer_head(
             request.producer_head.ok_or_else(missing("producer_head"))?,
         ),
+        producer_tasks: 1,
     })
 }
 

@@ -156,7 +156,9 @@ impl WorkerChannel for pb::worker_service_client::WorkerServiceClient<BoxCloneSy
         ctx: &Arc<TaskContext>,
     ) -> Result<Vec<BoxStream<'static, Result<RecordBatch>>>> {
         let d_cfg = DistributedConfig::from_session_config(ctx.session_config())?;
-        let buffer_budget_bytes = d_cfg.worker_connection_buffer_budget_bytes;
+        // The consumer's budget, shared by its connections to the stage's producer tasks.
+        let buffer_budget_bytes =
+            d_cfg.worker_connection_buffer_budget_bytes / request.producer_tasks.max(1);
 
         // We are retaining record batches in memory until they are consumed, so we need to account
         // for them in the memory pool.

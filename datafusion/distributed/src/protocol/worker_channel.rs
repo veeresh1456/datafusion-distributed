@@ -223,6 +223,10 @@ pub struct ExecuteTaskRequest {
     /// - A BroadcastExecHead implies a BroadcastExec at the head of the task.
     /// - A NoneHead does not need any specific head.
     pub producer_head: ProducerHead,
+    /// How many producer tasks of the stage the consumer reads from. A connection buffers its
+    /// share of the consumer's receive budget, so the consumer's buffers don't grow with the
+    /// number of producers. Not sent: the producer never reads it.
+    pub producer_tasks: usize,
 }
 
 pub struct GetWorkerInfoRequest {}
