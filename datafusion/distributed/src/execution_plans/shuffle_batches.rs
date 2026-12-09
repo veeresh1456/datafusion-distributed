@@ -10,7 +10,7 @@
 //! per-destination page is `clamp(driver.max-page-partitioning-buffer-size / partitions, 1,
 //! 1 MiB)`.
 
-use datafusion::arrow::array::RecordBatch;
+use datafusion::arrow::array::{Array, AsArray, RecordBatch};
 use datafusion::arrow::compute::concat_batches;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::common::Result;
@@ -99,7 +99,7 @@ impl ShuffleBatches {
     }
 
     fn push(&mut self, batch: RecordBatch) -> Result<()> {
-        let (rows, bytes) = (batch.num_rows(), batch.get_array_memory_size());
+        let (rows, bytes) = (batch.num_rows(), batch_bytes(&batch));
         if rows == 0 {
             return Ok(());
         }
@@ -142,6 +142,33 @@ impl ShuffleBatches {
     }
 }
 
+/// The bytes `batch`'s own rows hold. DataFusion cuts a hash or range repartition's outputs as
+/// slices of one reordered batch, and `get_array_memory_size` counts a slice's whole parent
+/// buffers: every output of an input batch would reserve the whole batch.
+fn batch_bytes(batch: &RecordBatch) -> usize {
+    batch
+        .columns()
+        .iter()
+        .map(|column| array_bytes(column.as_ref()))
+        .sum()
+}
+
+/// A view array's views and the bytes they point at past the inline ones (a slice keeps every
+/// data buffer of its parent); any other array's sliced buffers (`get_slice_memory_size`).
+fn array_bytes(array: &dyn Array) -> usize {
+    let views = array.len() * size_of::<u128>();
+    if let Some(strings) = array.as_string_view_opt() {
+        return views + strings.total_buffer_bytes_used();
+    }
+    if let Some(bytes) = array.as_binary_view_opt() {
+        return views + bytes.total_buffer_bytes_used();
+    }
+    array
+        .to_data()
+        .get_slice_memory_size()
+        .unwrap_or_else(|_| array.get_array_memory_size())
+}
+
 impl Stream for ShuffleBatches {
     type Item = Result<RecordBatch>;
 
@@ -175,5 +202,81 @@ impl Stream for ShuffleBatches {
 impl RecordBatchStream for ShuffleBatches {
     fn schema(&self) -> SchemaRef {
         self.input.schema()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use datafusion::arrow::array::{Int64Array, StringArray};
+    use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::datasource::memory::MemorySourceConfig;
+    use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, UnboundedMemoryPool};
+    use datafusion::physical_expr::Partitioning;
+    use datafusion::physical_expr::expressions::col;
+    use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+    use datafusion::prelude::SessionContext;
+
+    /// `rows` rows from `first` on: an id and a `width`-byte string.
+    fn wide(first: i64, rows: usize, width: usize) -> RecordBatch {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("s", DataType::Utf8, false),
+        ]));
+        let ids = Int64Array::from_iter_values(first..first + rows as i64);
+        let strings = StringArray::from_iter_values((0..rows).map(|_| "x".repeat(width)));
+        RecordBatch::try_new(schema, vec![Arc::new(ids), Arc::new(strings)]).unwrap()
+    }
+
+    /// The uncoalesced head passes each input batch's rows for an output through as one batch:
+    /// two input batches over four outputs give eight. DataFusion's coalescer would give four
+    /// (and hold them half-built); a coalescer emitting row by row would give 64. Either means a
+    /// DataFusion or arrow upgrade broke `uncoalesced`.
+    #[tokio::test]
+    async fn an_uncoalesced_head_passes_each_input_batchs_rows_through_as_one_batch() {
+        let batches = vec![wide(0, 32, 8), wide(32, 32, 8)];
+        let schema = batches[0].schema();
+        let input =
+            MemorySourceConfig::try_new_exec(&[batches], Arc::clone(&schema), None).unwrap();
+        let hash = Partitioning::Hash(vec![col("id", &schema).unwrap()], 4);
+        let head = RepartitionExec::try_new(input, hash).unwrap();
+        let head = uncoalesced(Arc::new(head)).unwrap();
+        let ctx = SessionContext::new().task_ctx();
+        let mut outputs = 0;
+        let mut rows = 0;
+        for partition in 0..4 {
+            let mut stream = head.execute(partition, Arc::clone(&ctx)).unwrap();
+            while let Some(batch) = stream.next().await {
+                outputs += 1;
+                rows += batch.unwrap().num_rows();
+            }
+        }
+        assert_eq!((outputs, rows), (8, 64));
+    }
+
+    /// Slices of one parent batch are measured by their own rows: ten 10-row slices of 10 KiB
+    /// rows, at 64 KiB a message, go out as two messages each (6 and 4 rows). Measured by their
+    /// parent (1 MiB) they would go out a row a message, and each would reserve the parent.
+    #[tokio::test]
+    async fn slices_are_cut_and_reserved_by_their_own_bytes() {
+        let parent = wide(0, 100, 10 * 1024);
+        let slices: Vec<_> = (0..10).map(|i| Ok(parent.slice(i * 10, 10))).collect();
+        let input = Box::pin(RecordBatchStreamAdapter::new(
+            parent.schema(),
+            futures::stream::iter(slices),
+        ));
+        let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+        let reservation = MemoryConsumer::new("test").register(&pool);
+        let mut batches = ShuffleBatches::new(input, 64 * 1024, 8192, reservation);
+        let mut messages = 0;
+        let mut rows = 0;
+        while let Some(batch) = batches.next().await {
+            let batch = batch.unwrap();
+            messages += 1;
+            rows += batch.num_rows();
+            assert!(pool.reserved() < 2 * 10 * 10 * 1024, "{}", pool.reserved());
+        }
+        assert_eq!((messages, rows), (20, 100));
+        assert_eq!(pool.reserved(), 0);
     }
 }
