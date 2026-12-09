@@ -1,11 +1,12 @@
 // Only the conversions touch `ParquetError`; the proto types below are always compiled so
 // that the wire format does not depend on which features an endpoint was built with.
+use super::datafusion_error::ExternalErrorProto;
 #[cfg(feature = "parquet")]
 use datafusion::parquet::errors::ParquetError;
 
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ParquetErrorProto {
-    #[prost(oneof = "ParquetErrorInnerProto", tags = "1,2,3,4,5,6,7")]
+    #[prost(oneof = "ParquetErrorInnerProto", tags = "1,2,3,4,5,6,7,8")]
     pub inner: Option<ParquetErrorInnerProto>,
 }
 
@@ -25,6 +26,10 @@ pub enum ParquetErrorInnerProto {
     External(String),
     #[prost(uint64, tag = "7")]
     NeedMoreData(u64),
+    /// An external error with the [DataFusionError](datafusion::common::DataFusionError) it
+    /// wraps, such as a refused memory reservation under an object store's error.
+    #[prost(message, tag = "8")]
+    ExternalWithSource(ExternalErrorProto),
 }
 
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -53,6 +58,9 @@ impl std::fmt::Display for ParquetErrorProto {
             }
             ParquetErrorInnerProto::External(msg) => write!(f, "External: {msg}"),
             ParquetErrorInnerProto::NeedMoreData(n) => write!(f, "NeedMoreData: {n}"),
+            ParquetErrorInnerProto::ExternalWithSource(err) => {
+                write!(f, "External: {}", err.message)
+            }
         }
     }
 }
@@ -82,7 +90,10 @@ impl ParquetErrorProto {
                 )),
             },
             ParquetError::External(err) => ParquetErrorProto {
-                inner: Some(ParquetErrorInnerProto::External(err.to_string())),
+                inner: Some(match ExternalErrorProto::from_error(err.as_ref()) {
+                    Some(err) => ParquetErrorInnerProto::ExternalWithSource(err),
+                    None => ParquetErrorInnerProto::External(err.to_string()),
+                }),
             },
             ParquetError::NeedMoreData(a) => ParquetErrorProto {
                 inner: Some(ParquetErrorInnerProto::NeedMoreData(*a as u64)),
@@ -112,6 +123,9 @@ impl ParquetErrorProto {
                 ParquetError::External(Box::from(msg.to_string()))
             }
             ParquetErrorInnerProto::NeedMoreData(n) => ParquetError::NeedMoreData(*n as usize),
+            ParquetErrorInnerProto::ExternalWithSource(err) => {
+                ParquetError::External(Box::new(err.to_error()))
+            }
         }
     }
 }

@@ -14,7 +14,7 @@ use std::sync::Arc;
 pub struct DataFusionErrorProto {
     #[prost(
         oneof = "DataFusionErrorInnerProto",
-        tags = "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19"
+        tags = "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20"
     )]
     pub inner: Option<DataFusionErrorInnerProto>,
 }
@@ -59,6 +59,45 @@ pub enum DataFusionErrorInnerProto {
     Collection(DataFusionCollectionErrorProto),
     #[prost(message, boxed, tag = "19")]
     Shared(Box<DataFusionErrorProto>),
+    #[prost(message, tag = "20")]
+    ExternalWithSource(ExternalErrorProto),
+}
+
+/// An error sent as its text, with the first [DataFusionError] in its source chain: a type the
+/// protocol sends only as text (an external or a Parquet error) would otherwise lose what it
+/// wraps, so a refused memory reservation under a Parquet reader's error would arrive as an
+/// internal error rather than `ResourcesExhausted`.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ExternalErrorProto {
+    #[prost(string, tag = "1")]
+    pub message: String,
+    #[prost(message, boxed, tag = "2")]
+    pub source: Option<Box<DataFusionErrorProto>>,
+}
+
+impl ExternalErrorProto {
+    /// `err` with the first [DataFusionError] in its source chain (`err` included), if any.
+    pub fn from_error(err: &(dyn Error + 'static)) -> Option<Self> {
+        let source = std::iter::successors(Some(err), |e| e.source())
+            .find_map(|e| e.downcast_ref::<DataFusionError>())?;
+        Some(Self {
+            message: err.to_string(),
+            source: Some(Box::new(DataFusionErrorProto::from_datafusion_error(
+                source,
+            ))),
+        })
+    }
+
+    /// The error as text, its [DataFusionError] as its source.
+    pub fn to_error(&self) -> DistributedDataFusionGenericError {
+        DistributedDataFusionGenericError {
+            message: self.message.clone(),
+            source: self
+                .source
+                .as_ref()
+                .map(|source| Arc::new(source.to_datafusion_err())),
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -141,7 +180,10 @@ impl DataFusionErrorProto {
                 inner: Some(DataFusionErrorInnerProto::ResourceExhausted(msg.clone())),
             },
             DataFusionError::External(err) => DataFusionErrorProto {
-                inner: Some(DataFusionErrorInnerProto::External(err.to_string())),
+                inner: Some(match ExternalErrorProto::from_error(err.as_ref()) {
+                    Some(err) => DataFusionErrorInnerProto::ExternalWithSource(err),
+                    None => DataFusionErrorInnerProto::External(err.to_string()),
+                }),
             },
             DataFusionError::Context(ctx, err) => DataFusionErrorProto {
                 inner: Some(DataFusionErrorInnerProto::Context(
@@ -254,7 +296,11 @@ impl DataFusionErrorProto {
             DataFusionErrorInnerProto::External(generic) => {
                 DataFusionError::External(Box::new(DistributedDataFusionGenericError {
                     message: generic.clone(),
+                    source: None,
                 }))
+            }
+            DataFusionErrorInnerProto::ExternalWithSource(err) => {
+                DataFusionError::External(Box::new(err.to_error()))
             }
             DataFusionErrorInnerProto::Context(err) => DataFusionError::Context(
                 err.ctx.clone(),
@@ -288,6 +334,8 @@ impl DataFusionErrorProto {
 #[derive(Clone, Debug)]
 pub struct DistributedDataFusionGenericError {
     pub message: String,
+    /// The [DataFusionError] the error wrapped where it was raised.
+    pub source: Option<Arc<DataFusionError>>,
 }
 
 impl std::fmt::Display for DistributedDataFusionGenericError {
@@ -296,7 +344,11 @@ impl std::fmt::Display for DistributedDataFusionGenericError {
     }
 }
 
-impl Error for DistributedDataFusionGenericError {}
+impl Error for DistributedDataFusionGenericError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        self.source.as_deref().map(|e| e as &(dyn Error + 'static))
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -426,9 +478,39 @@ mod tests {
     }
 
     #[test]
+    fn a_wrapped_datafusion_error_keeps_its_kind() {
+        let refused = DataFusionError::ResourcesExhausted("refused".to_string());
+        let store = ObjectStoreError::Generic {
+            store: "memory",
+            source: Box::new(refused),
+        };
+        let errors = [
+            DataFusionError::ParquetError(Box::new(ParquetError::External(Box::new(store)))),
+            DataFusionError::External(Box::new(DataFusionError::ResourcesExhausted(
+                "refused".to_string(),
+            ))),
+        ];
+        for original in errors {
+            let proto = DataFusionErrorProto::from_datafusion_error(&original);
+            let proto = DataFusionErrorProto::decode(proto.encode_to_vec().as_ref()).unwrap();
+            let recovered = proto.to_datafusion_err();
+            assert_eq!(original.to_string(), recovered.to_string());
+            let found =
+                std::iter::successors(Some(&recovered as &dyn Error), |e| e.source()).any(|e| {
+                    matches!(
+                        e.downcast_ref::<DataFusionError>(),
+                        Some(DataFusionError::ResourcesExhausted(_))
+                    )
+                });
+            assert!(found, "{recovered:?}");
+        }
+    }
+
+    #[test]
     fn test_distributed_generic_error() {
         let generic_error = DistributedDataFusionGenericError {
             message: "test message".to_string(),
+            source: None,
         };
 
         assert_eq!(generic_error.to_string(), "test message");
