@@ -78,8 +78,10 @@ extensions_options! {
         /// aggregation significantly reduces cardinality, but adds overhead when it does not.
         pub partial_reduce: bool, default = false
         /// Soft byte budget that a consumer task buffers in memory, per network boundary, before
-        /// pausing the gRPC pulls from the producer tasks: each [WorkerConnection] gets an equal
-        /// part of it, so the total does not grow with the number of producers. Per-partition
+        /// pausing the gRPC pulls from the producer tasks, when its memory pool has no limit; with
+        /// a limit, the budget is the pool's limit over `target_partitions`. Each
+        /// [WorkerConnection] gets an equal part of it, so the total does not grow with the
+        /// number of producers. Per-partition
         /// channels are unbounded (to avoid head-of-line blocking between sibling partitions), so
         /// backpressure is enforced per connection. A single message larger than its part will
         /// still be admitted (otherwise we would livelock), so the actual peak per connection is

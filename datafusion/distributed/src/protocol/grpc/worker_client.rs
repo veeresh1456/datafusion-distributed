@@ -26,7 +26,7 @@ use datafusion::common::instant::Instant;
 use datafusion::common::runtime::SpawnedTask;
 use datafusion::common::{DataFusionError, Result};
 use datafusion::execution::TaskContext;
-use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
+use datafusion::execution::memory_pool::{MemoryConsumer, MemoryLimit, MemoryReservation};
 use datafusion::physical_expr_common::metrics::{Count, Label, MetricBuilder, MetricValue, Time};
 use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, Gauge};
 use datafusion_proto::protobuf;
@@ -156,9 +156,17 @@ impl WorkerChannel for pb::worker_service_client::WorkerServiceClient<BoxCloneSy
         ctx: &Arc<TaskContext>,
     ) -> Result<Vec<BoxStream<'static, Result<RecordBatch>>>> {
         let d_cfg = DistributedConfig::from_session_config(ctx.session_config())?;
-        // The consumer's budget, shared by its connections to the stage's producer tasks.
-        let buffer_budget_bytes =
-            d_cfg.worker_connection_buffer_budget_bytes / request.producer_tasks.max(1);
+        // The consumer task's budget for this shuffle is one partition's part of its memory pool
+        // (the query's share, over the cores), so it derives from the machine, and its
+        // connections to the stage's producer tasks share it. Peer: Spark's
+        // `spark.reducer.maxSizeInFlight`, one budget per reduce task for all its fetches.
+        let consumer_budget = match ctx.memory_pool().memory_limit() {
+            MemoryLimit::Finite(bytes) => bytes / ctx.session_config().target_partitions().max(1),
+            MemoryLimit::Infinite | MemoryLimit::Unknown => {
+                d_cfg.worker_connection_buffer_budget_bytes
+            }
+        };
+        let buffer_budget_bytes = consumer_budget / request.producer_tasks.max(1);
 
         // We are retaining record batches in memory until they are consumed, so we need to account
         // for them in the memory pool.
