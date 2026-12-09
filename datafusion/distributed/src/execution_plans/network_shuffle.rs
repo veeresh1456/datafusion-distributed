@@ -1,5 +1,6 @@
 use crate::common::require_one_child;
 use crate::distributed_planner::ProducerHead;
+use crate::execution_plans::ShuffleBatches;
 use crate::execution_plans::common::{salted_partitioning, scale_partitioning};
 use crate::stage::{LocalStage, Stage};
 use crate::worker::WorkerConnectionPool;
@@ -375,34 +376,42 @@ impl ExecutionPlan for NetworkShuffleExec {
         if streams.is_empty() {
             return Ok(Box::pin(EmptyRecordBatchStream::new(self.schema())));
         }
-        // When there is only one input task stream, no merging or interleaving is needed.
-        if streams.len() == 1 {
-            return Ok(streams.pop().unwrap());
-        }
-
-        if let Some(ordering) = self.properties.output_ordering()
-            && !ordering.is_empty()
-        {
-            let reservation = MemoryConsumer::new(format!("NetworkShuffleExec[{partition}]"))
-                .register(&context.runtime_env().memory_pool);
-            let batch_size = context.session_config().batch_size();
-            // StreamingMergeBuilder requires BaselineMetrics (panics if not provided).
-            // Pass an isolated metrics set to avoid double-counting into worker_connections.metrics.
-            let metrics = BaselineMetrics::new(&ExecutionPlanMetricsSet::new(), partition);
-            StreamingMergeBuilder::new()
-                .with_streams(streams)
-                .with_schema(self.schema())
-                .with_expressions(ordering)
-                .with_metrics(metrics)
-                .with_batch_size(batch_size)
-                .with_reservation(reservation)
-                .build()
-        } else {
-            Ok(Box::pin(RecordBatchStreamAdapter::new(
-                self.schema(),
-                futures::stream::select_all(streams),
-            )))
-        }
+        let ordering = self
+            .properties
+            .output_ordering()
+            .filter(|ordering| !ordering.is_empty() && streams.len() > 1);
+        let reservation = MemoryConsumer::new(format!("NetworkShuffleExec[{partition}]"))
+            .register(&context.runtime_env().memory_pool);
+        let batch_size = context.session_config().batch_size();
+        let Some(ordering) = ordering else {
+            // The producers send batches of at most a shuffle batch's bytes (`ShuffleBatches`);
+            // the operators above get `batch_size` rows again, as the producers' coalescers made
+            // them.
+            let input = match streams.len() {
+                1 => streams.remove(0),
+                _ => Box::pin(RecordBatchStreamAdapter::new(
+                    self.schema(),
+                    futures::stream::select_all(streams),
+                )),
+            };
+            return Ok(Box::pin(ShuffleBatches::new(
+                input,
+                usize::MAX,
+                batch_size,
+                reservation,
+            )));
+        };
+        // StreamingMergeBuilder requires BaselineMetrics (panics if not provided).
+        // Pass an isolated metrics set to avoid double-counting into worker_connections.metrics.
+        let metrics = BaselineMetrics::new(&ExecutionPlanMetricsSet::new(), partition);
+        StreamingMergeBuilder::new()
+            .with_streams(streams)
+            .with_schema(self.schema())
+            .with_expressions(ordering)
+            .with_metrics(metrics)
+            .with_batch_size(batch_size)
+            .with_reservation(reservation)
+            .build()
     }
 
     fn metrics(&self) -> Option<MetricsSet> {

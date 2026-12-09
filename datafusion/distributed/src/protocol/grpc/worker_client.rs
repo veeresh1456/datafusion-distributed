@@ -1,6 +1,9 @@
 use super::TASK_KEY_QUERY_ID_HEADER;
 use super::channel_resolver::BoxCloneSyncChannel;
-use super::errors::{map_flight_to_datafusion_error, map_status_to_datafusion_error};
+use super::errors::{
+    datafusion_error_to_tonic_status, map_flight_to_datafusion_error,
+    map_status_to_datafusion_error,
+};
 use super::generated::worker as pb;
 use crate::common::{RetryOutcome, on_drop_stream, serialize_uuid};
 use crate::grpc::errors::tonic_status_to_datafusion_error;
@@ -317,7 +320,10 @@ impl WorkerChannel for pb::worker_service_client::WorkerServiceClient<BoxCloneSy
                 // memory reservation means releasing the memory from the pool for that specific
                 // message
                 let size = flight_data.encoded_len();
-                memory_reservation.grow(size);
+                // Counted in the query's memory: a message it refuses fails the query cleanly.
+                if let Err(err) = memory_reservation.try_grow(size) {
+                    return fanout(&per_partition_tx, datafusion_error_to_tonic_status(err));
+                }
 
                 // Update memory related metrics.
                 msg_count.add(1);

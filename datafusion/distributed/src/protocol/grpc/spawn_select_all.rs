@@ -1,5 +1,6 @@
 use arrow_flight::FlightData;
 use datafusion::arrow::array::RecordBatch;
+use datafusion::common::DataFusionError;
 use datafusion::common::runtime::SpawnedTask;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool};
 use futures::{Stream, StreamExt};
@@ -9,12 +10,13 @@ use tokio_stream::wrappers::ReceiverStream;
 /// Consumes all the provided streams in parallel sending their produced messages to a single
 /// queue in random order. The resulting queue is returned as a stream.
 ///
-/// Uses a bounded channel with send timeout to detect when the client has stopped consuming
-/// (e.g., due to disconnect), allowing for prompt cleanup of resources.
+/// Each stream's messages wait in a bounded channel, reserved from `pool` until they are taken. A
+/// message the pool refuses ends its stream with the pool's error, made an `Err` by `refused`.
 pub(crate) fn spawn_select_all<T, El, Err>(
     inner: Vec<T>,
     pool: Arc<dyn MemoryPool>,
     queue_size: usize,
+    refused: fn(DataFusionError) -> Err,
 ) -> impl Stream<Item = Result<El, Err>>
 where
     T: Stream<Item = Result<El, Err>> + Send + Unpin + 'static,
@@ -41,8 +43,11 @@ where
                 };
                 let Some(msg) = msg else { return };
 
-                if let Ok(msg) = &msg {
-                    reservation.grow(msg.get_memory_size());
+                if let Ok(msg) = &msg
+                    && let Err(err) = reservation.try_grow(msg.get_memory_size())
+                {
+                    let _ = in_tx.send(Err(refused(err))).await;
+                    return;
                 }
 
                 if in_tx.send(msg).await.is_err() {
@@ -97,6 +102,7 @@ mod tests {
             ],
             Arc::clone(&pool),
             5,
+            |err| err.to_string(),
         );
         tokio::time::sleep(tokio::time::Duration::from_millis(1)).await;
         let reserved = pool.reserved();
@@ -130,6 +136,7 @@ mod tests {
             ])],
             Arc::clone(&pool),
             1,
+            |err| err.to_string(),
         );
         // First two messages are buffered (1+2)
         tokio::time::sleep(tokio::time::Duration::from_millis(1)).await;

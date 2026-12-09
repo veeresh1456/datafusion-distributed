@@ -161,7 +161,9 @@ impl TaskData {
             let producer_head =
                 producer_head.ensure_decoded(self.base_plan.schema(), &self.task_ctx)?;
 
-            Ok(producer_head.insert(Arc::clone(&self.base_plan))?)
+            let head = producer_head.insert(Arc::clone(&self.base_plan))?;
+            // Its outputs are coalesced by bytes where they are sent (`Worker::execute_task`).
+            Ok(crate::execution_plans::uncoalesced(head)?)
         });
         match result {
             Ok(plan) => Ok(Arc::clone(plan)),

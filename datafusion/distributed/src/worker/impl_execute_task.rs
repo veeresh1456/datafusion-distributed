@@ -1,8 +1,10 @@
 use crate::ExecuteTaskRequest;
+use crate::execution_plans::{ShuffleBatches, message_bytes};
 use crate::worker::worker_service::Worker;
 use datafusion::common::exec_datafusion_err;
 use datafusion::common::{Result, exec_err};
 use datafusion::error::DataFusionError;
+use datafusion::execution::memory_pool::MemoryConsumer;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use std::sync::Arc;
@@ -39,6 +41,10 @@ impl Worker {
         let task_ctx = task_data.task_ctx;
         let partition_count = plan.properties().partitioning.partition_count();
         let plan_name = plan.name();
+        let bytes = message_bytes(&plan);
+        let batch_size = task_ctx.session_config().batch_size();
+        let reservation = MemoryConsumer::new(format!("{plan_name} shuffle batches"))
+            .register(task_ctx.memory_pool());
 
         // Execute all the requested partitions at once, and collect all the streams so that they
         // can be merged into a single one at the end of this function.
@@ -53,8 +59,14 @@ impl Worker {
 
             let stream = outcome_tracker.track(plan.execute(partition, Arc::clone(&task_ctx))?);
             let stream_schema = plan.schema();
+            let stream = Box::pin(RecordBatchStreamAdapter::new(stream_schema, stream));
 
-            streams.push(Box::pin(RecordBatchStreamAdapter::new(stream_schema, stream)) as _);
+            streams.push(Box::pin(ShuffleBatches::new(
+                stream,
+                bytes,
+                batch_size,
+                reservation.new_empty(),
+            )) as _);
         }
         Ok((streams, task_ctx))
     }

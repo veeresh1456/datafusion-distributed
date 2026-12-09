@@ -34,7 +34,9 @@ use tonic::metadata::MetadataMap;
 use tonic::{Request, Response, Status, Streaming};
 use url::Url;
 
-const RECORD_BATCH_BUFFER_SIZE: usize = 2;
+/// Messages waiting per partition stream, besides the one its task holds. Each carries at most a
+/// shuffle batch's bytes (`message_bytes`), so a stream holds about two of them.
+const RECORD_BATCH_BUFFER_SIZE: usize = 1;
 
 impl Worker {
     /// Converts this [Worker] into a [`WorkerServiceServer`] with high default message size limits.
@@ -185,7 +187,12 @@ impl pb::worker_service_server::WorkerService for Worker {
         // Merge all the per-partition streams into one. Each message in the stream is marked with
         // the original partition, so they can be reconstructed at the other side of the boundary.
         let memory_pool = Arc::clone(&task_ctx.runtime_env().memory_pool);
-        let stream = spawn_select_all(flight_streams, memory_pool, RECORD_BATCH_BUFFER_SIZE);
+        let stream = spawn_select_all(
+            flight_streams,
+            memory_pool,
+            RECORD_BATCH_BUFFER_SIZE,
+            |err| FlightError::Tonic(Box::new(datafusion_error_to_tonic_status(err))),
+        );
 
         Ok(Response::new(Box::pin(stream.map_err(|err| match err {
             FlightError::Tonic(status) => *status,
@@ -453,14 +460,8 @@ fn build_flight_data_stream(
         // Note that we do garbage collection of unused dictionary values above, so we are not sending
         // unused dictionary values over the wire.
         .with_dictionary_handling(DictionaryHandling::Resend)
-        // Set max flight data size to unlimited.
-        // This requires servers and clients to also be configured to handle unlimited sizes.
-        // Using unlimited sizes avoids splitting RecordBatches into multiple FlightData messages,
-        // which could add significant overhead for large RecordBatches.
-        // The only reason to split them really is if the client/server are configured with a message size limit,
-        // which mainly makes sense in a public network scenario where you want to avoid DoS attacks.
-        // Since all of our Arrow Flight communication happens within trusted data plane networks,
-        // we can safely use unlimited sizes here.
+        // No split here: each batch is already at most a shuffle batch's bytes (`ShuffleBatches`,
+        // which slices a wider one), so one batch is one message, encoded when it is sent.
         .with_max_flight_data_size(usize::MAX)
         .build(
             stream

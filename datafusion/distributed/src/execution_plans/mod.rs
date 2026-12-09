@@ -7,6 +7,7 @@ mod network_broadcast;
 mod network_coalesce;
 mod network_shuffle;
 mod sampler;
+mod shuffle_batches;
 
 #[cfg(any(test, feature = "integration"))]
 pub mod benchmarks;
@@ -19,3 +20,4 @@ pub use network_broadcast::NetworkBroadcastExec;
 pub use network_coalesce::NetworkCoalesceExec;
 pub use network_shuffle::{NetworkShuffleExec, PRODUCER_SALT_DEFAULT, ShuffleMode};
 pub use sampler::SamplerExec;
+pub(crate) use shuffle_batches::{ShuffleBatches, message_bytes, uncoalesced};
