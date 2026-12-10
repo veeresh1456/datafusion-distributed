@@ -162,8 +162,9 @@ impl TaskData {
                 producer_head.ensure_decoded(self.base_plan.schema(), &self.task_ctx)?;
 
             let head = producer_head.insert(Arc::clone(&self.base_plan))?;
-            // Its outputs are coalesced by bytes where they are sent (`Worker::execute_task`).
-            Ok(crate::execution_plans::uncoalesced(head)?)
+            // An unordered hash or range head copies each output's rows into batches of their
+            // own; its outputs are coalesced by bytes where they are sent (`Worker::execute_task`).
+            Ok(crate::execution_plans::producer_head(head)?)
         });
         match result {
             Ok(plan) => Ok(Arc::clone(plan)),
