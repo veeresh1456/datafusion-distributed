@@ -909,12 +909,13 @@ mod tests {
         .try_with_sort_information(vec![ordering])?;
         let input = DataSourceExec::from_data_source(source);
 
-        for preserve_order in [false, true] {
+        // A bounded flag dropped on the wire would silently leave a keyed write's producers unbounded.
+        for (preserve_order, bounded) in [(false, false), (true, false), (false, true)] {
             let encoded = encode_producer_head(
                 ProducerHead::RepartitionExec {
                     partitioning: MaybeEncoded::Decoded(Partitioning::RoundRobinBatch(2)),
                     preserve_order,
-                    bounded: false,
+                    bounded,
                 },
                 &ctx,
             )?;
@@ -926,6 +927,10 @@ mod tests {
             let head =
                 decode_producer_head(pb::execute_task_request::ProducerHead::Repartition(decoded))
                     .ensure_decoded(Arc::clone(&schema), &ctx)?;
+            assert!(
+                matches!(head, ProducerHead::RepartitionExec { bounded: b, .. } if b == bounded),
+                "the bounded flag was not preserved over the wire"
+            );
             let plan = head.insert(input.clone())?;
             assert_eq!(plan.output_ordering().is_some(), preserve_order);
         }

@@ -1341,6 +1341,27 @@ mod tests {
         Ok(())
     }
 
+    /// A bounded flag dropped by the codec would silently leave a keyed write's producers unbounded.
+    #[test]
+    fn test_roundtrip_bounded_shuffle() -> datafusion::common::Result<()> {
+        let codec = DistributedCodec;
+        let ctx = create_context();
+        let part = Partitioning::Hash(vec![Arc::new(Column::new("a", 0))], 4);
+        let shuffle = new_network_hash_shuffle_exec(
+            part,
+            EquivalenceProperties::new(schema_i32("a")),
+            dummy_stage(),
+            ShuffleMode::Direct,
+        );
+        let plan: Arc<dyn ExecutionPlan> = Arc::new(shuffle.with_bounded_producer());
+        let mut buf = Vec::new();
+        codec.try_encode(plan, &mut buf, &default_proto_converter())?;
+        let decoded = codec.try_decode(&buf, &[], &ctx, &default_proto_converter())?;
+        let decoded = decoded.downcast_ref::<NetworkShuffleExec>().unwrap();
+        assert!(decoded.bounded_producer());
+        Ok(())
+    }
+
     #[test]
     fn test_roundtrip_salted_shuffle() -> datafusion::common::Result<()> {
         let codec = DistributedCodec;

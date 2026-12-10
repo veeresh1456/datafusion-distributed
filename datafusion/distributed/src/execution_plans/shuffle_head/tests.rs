@@ -223,8 +223,9 @@ async fn an_input_error_reaches_every_output() {
 /// DataFusion's repartition sends it to, once.
 #[tokio::test]
 async fn an_outputs_rows_go_in_chunks_of_at_most_a_message_and_each_row_once() {
-    // 100 rows of 64 KiB an input batch: about 3 MiB of each for each of two outputs.
-    let width = 64 * 1024;
+    // 100 rows of 60 KiB an input batch: about 3 MiB of each for each of two outputs (a format width is at most
+    // 65,535).
+    let width = 60 * 1024;
     let parent = rows(0, 100, width);
     let per_row = parent.get_array_memory_size() / parent.num_rows();
     let (input, schema) = input(width);
