@@ -117,6 +117,9 @@ impl ShuffleBatches {
     }
 
     fn push(&mut self, batch: RecordBatch) -> Result<()> {
+        // A producer copies a batch that pins its parent before reserving it, so what it holds is
+        // what it reserves; a wide batch's slices are compacted again as they leave.
+        let batch = if self.compact { compacted(batch)? } else { batch };
         let (rows, bytes) = (batch.num_rows(), batch_bytes(&batch));
         if rows == 0 {
             return Ok(());
@@ -185,12 +188,13 @@ pub(crate) fn compacted(batch: RecordBatch) -> Result<RecordBatch> {
 }
 
 fn compact_column(array: ArrayRef) -> Result<ArrayRef> {
+    // A dictionary keeps only the values its keys use, always: Flight sends every value with it.
+    if let Some(dictionary) = array.as_any_dictionary_opt() {
+        return Ok(garbage_collect_any_dictionary(dictionary)?);
+    }
     let own = array_bytes(array.as_ref()).max(1);
     if array.get_array_memory_size() <= own.saturating_mul(MAX_PINNED_RATIO) {
         return Ok(array);
-    }
-    if let Some(dictionary) = array.as_any_dictionary_opt() {
-        return Ok(garbage_collect_any_dictionary(dictionary)?);
     }
     if let Some(strings) = array.as_string_view_opt() {
         return Ok(Arc::new(strings.gc()));

@@ -33,7 +33,7 @@ use crate::common::require_one_child;
 use crate::execution_plans::uncoalesced;
 use arrow_select::dictionary::garbage_collect_any_dictionary;
 use datafusion::arrow::array::{
-    Array, ArrayRef, AsArray, RecordBatch, RecordBatchOptions, UInt32Array, new_null_array,
+    ArrayRef, AsArray, RecordBatch, RecordBatchOptions, UInt32Array, new_null_array,
 };
 use datafusion::arrow::compute::take_arrays;
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef, UInt32Type};
@@ -609,6 +609,8 @@ mod tests {
     use datafusion::execution::runtime_env::RuntimeEnvBuilder;
     use datafusion::physical_expr::expressions::col;
     use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr, RangePartitioning, SplitPoint};
+    use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+    use datafusion::physical_plan::streaming::{PartitionStream, StreamingTableExec};
     use datafusion::prelude::{SessionConfig, SessionContext};
 
     /// `count` rows from `first` on: an id; a hash, the id mod 100; a key, null on every fifth
@@ -770,5 +772,48 @@ mod tests {
             }
         }
         assert_eq!(rows_seen, 200);
+    }
+
+    /// An input that yields one batch, then fails.
+    #[derive(Debug)]
+    struct Failing(SchemaRef);
+
+    impl PartitionStream for Failing {
+        fn schema(&self) -> &SchemaRef {
+            &self.0
+        }
+
+        fn execute(&self, _: Arc<TaskContext>) -> SendableRecordBatchStream {
+            let items = vec![Ok(rows(0, 10, 8)), internal_err!("the input failed")];
+            let stream = futures::stream::iter(items);
+            Box::pin(RecordBatchStreamAdapter::new(Arc::clone(&self.0), stream))
+        }
+    }
+
+    /// A consumer must see the producer's failure, not a short stream it would take for all rows.
+    #[tokio::test]
+    async fn an_input_error_reaches_every_output() {
+        let schema = rows(0, 1, 8).schema();
+        let failing: Arc<dyn PartitionStream> = Arc::new(Failing(Arc::clone(&schema)));
+        let input = StreamingTableExec::try_new(
+            Arc::clone(&schema),
+            vec![failing],
+            None,
+            vec![],
+            false,
+            None,
+        )
+        .unwrap();
+        let hash = Partitioning::Hash(vec![col("id", &schema).unwrap()], 4);
+        let head = head(Arc::new(input), hash);
+        let ctx = SessionContext::new().task_ctx();
+        for partition in 0..4 {
+            let mut stream = head.execute(partition, Arc::clone(&ctx)).unwrap();
+            let mut failed = false;
+            while let Some(batch) = stream.next().await {
+                failed |= batch.is_err();
+            }
+            assert!(failed, "output {partition} ended without the input's error");
+        }
     }
 }
