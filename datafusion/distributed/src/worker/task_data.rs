@@ -160,11 +160,12 @@ impl TaskData {
         let result = self.final_plan.get_or_init(|| {
             let producer_head =
                 producer_head.ensure_decoded(self.base_plan.schema(), &self.task_ctx)?;
+            let bounded = producer_head.bounded();
 
             let head = producer_head.insert(Arc::clone(&self.base_plan))?;
             // An unordered hash or range head copies each output's rows into batches of their
             // own; its outputs are coalesced by bytes where they are sent (`Worker::execute_task`).
-            Ok(crate::execution_plans::producer_head(head)?)
+            Ok(crate::execution_plans::producer_head(head, bounded)?)
         });
         match result {
             Ok(plan) => Ok(Arc::clone(plan)),

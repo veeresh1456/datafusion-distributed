@@ -6,16 +6,17 @@ use super::errors::{
 };
 use super::generated::worker as pb;
 use crate::common::{RetryOutcome, on_drop_stream, serialize_uuid};
+use crate::execution_plans::task_buffer_bytes;
 use crate::grpc::errors::tonic_status_to_datafusion_error;
 use crate::grpc::generated::worker::FlightAppMetadata;
 use crate::metrics::metrics_set_proto_to_df;
 use crate::{
     BytesMetricExt, CoordinatorToWorkerMsg, DISTRIBUTED_DATAFUSION_TASK_ID_LABEL,
-    DistributedConfig, ExecuteTaskRequest, FirstLatencyMetric, GetWorkerInfoRequest,
-    GetWorkerInfoResponse, LatencyMetricExt, LoadInfo, MaxLatencyMetric, MaybeEncoded,
-    MinLatencyMetric, P50LatencyMetric, P95LatencyMetric, ProducedDynamicFilter, ProducerHead,
-    SetPlanRequest, TaskCompletedDynamicFilters, TaskDynamicFilter, TaskKey, TaskMetrics,
-    WorkUnitBatch, WorkUnitFeedDeclaration, WorkUnitMsg, WorkerChannel, WorkerToCoordinatorMsg,
+    ExecuteTaskRequest, FirstLatencyMetric, GetWorkerInfoRequest, GetWorkerInfoResponse,
+    LatencyMetricExt, LoadInfo, MaxLatencyMetric, MaybeEncoded, MinLatencyMetric, P50LatencyMetric,
+    P95LatencyMetric, ProducedDynamicFilter, ProducerHead, SetPlanRequest,
+    TaskCompletedDynamicFilters, TaskDynamicFilter, TaskKey, TaskMetrics, WorkUnitBatch,
+    WorkUnitFeedDeclaration, WorkUnitMsg, WorkerChannel, WorkerToCoordinatorMsg,
 };
 use arrow_flight::FlightData;
 use arrow_flight::decode::FlightRecordBatchStream;
@@ -26,7 +27,7 @@ use datafusion::common::instant::Instant;
 use datafusion::common::runtime::SpawnedTask;
 use datafusion::common::{DataFusionError, Result};
 use datafusion::execution::TaskContext;
-use datafusion::execution::memory_pool::{MemoryConsumer, MemoryLimit, MemoryReservation};
+use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion::physical_expr_common::metrics::{Count, Label, MetricBuilder, MetricValue, Time};
 use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, Gauge};
 use datafusion_proto::protobuf;
@@ -155,18 +156,9 @@ impl WorkerChannel for pb::worker_service_client::WorkerServiceClient<BoxCloneSy
         metrics: ExecutionPlanMetricsSet,
         ctx: &Arc<TaskContext>,
     ) -> Result<Vec<BoxStream<'static, Result<RecordBatch>>>> {
-        let d_cfg = DistributedConfig::from_session_config(ctx.session_config())?;
-        // The consumer task's budget for this shuffle is one partition's part of its memory pool
-        // (the query's share, over the cores), so it derives from the machine, and its
-        // connections to the stage's producer tasks share it. Peer: Spark's
-        // `spark.reducer.maxSizeInFlight`, one budget per reduce task for all its fetches.
-        let consumer_budget = match ctx.memory_pool().memory_limit() {
-            MemoryLimit::Finite(bytes) => bytes / ctx.session_config().target_partitions().max(1),
-            MemoryLimit::Infinite | MemoryLimit::Unknown => {
-                d_cfg.worker_connection_buffer_budget_bytes
-            }
-        };
-        let buffer_budget_bytes = consumer_budget / request.producer_tasks.max(1);
+        // The consumer task's budget for this shuffle derives from the machine, and its
+        // connections to the stage's producer tasks share it.
+        let buffer_budget_bytes = task_buffer_bytes(ctx)? / request.producer_tasks.max(1);
 
         // We are retaining record batches in memory until they are consumed, so we need to account
         // for them in the memory pool.
@@ -511,9 +503,11 @@ pub(super) fn encode_producer_head(
         ProducerHead::RepartitionExec {
             partitioning,
             preserve_order,
+            bounded,
         } => pb::execute_task_request::ProducerHead::Repartition(pb::RepartitionExecHead {
             partitioning: partitioning.encode(ctx)?,
             preserve_order,
+            bounded,
         }),
     })
 }
@@ -920,6 +914,7 @@ mod tests {
                 ProducerHead::RepartitionExec {
                     partitioning: MaybeEncoded::Decoded(Partitioning::RoundRobinBatch(2)),
                     preserve_order,
+                    bounded: false,
                 },
                 &ctx,
             )?;

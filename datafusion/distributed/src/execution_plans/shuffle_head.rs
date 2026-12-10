@@ -11,7 +11,9 @@
 //! 57,055,856 bytes for slices of a few rows; the shuffle spilled 18.8 GB. Here rows are routed by
 //! DataFusion's own [BatchPartitioner], so every row goes to the output it went to before, and
 //! each output's rows are copied once into buffers of their own: a batch holds, and reserves, only
-//! its rows' bytes.
+//! its rows' bytes. Each output's rows are copied in chunks of at most a shuffle batch's bytes
+//! ([message_bytes_for], at most 1 MiB), cut by the input batch's average row as arrow-flight cuts
+//! a batch for a message, so the stream sending them never cuts and copies them again.
 //!
 //! Memory: each input task reserves the bytes of all its outputs' batches for an input batch at
 //! once, a single call to the pool per input batch however many outputs there are; each batch
@@ -19,18 +21,22 @@
 //! refusal the input batch's outputs are spilled through DataFusion's spill pool, one spill
 //! channel per output, as [RepartitionExec] spills, and read back in their turn.
 //!
-//! Flow: the per-output queues are unbounded, with spill on refusal, and nothing here waits.
-//! [RepartitionExec] also stops an input while every output holds a batch (its gate, private to
-//! DataFusion); with as many outputs as a shuffle has one is nearly always empty, so its queues
-//! behave the same, but with few outputs this head keeps pulling where [RepartitionExec] would
-//! hold. Order-preserving and round-robin heads keep [RepartitionExec] (see [producer_head]).
+//! Flow: the per-output queues are unbounded, with spill on refusal. A bounded head (a shuffle
+//! marked [NetworkShuffleExec::with_bounded_producer](crate::NetworkShuffleExec)) also stops each
+//! input task while the outputs that a stream reads hold more than the task's bound ([Bound]).
+//! Otherwise nothing here waits: [RepartitionExec] stops an input while every output holds a
+//! batch (its gate, private to DataFusion); with as many outputs as a shuffle has one is nearly
+//! always empty, so its queues behave the same, but with few outputs this head keeps pulling
+//! where [RepartitionExec] would hold. Order-preserving and round-robin heads keep
+//! [RepartitionExec] (see [producer_head]).
 //!
 //! Peers: Trino's `PagePartitioner`, which appends each row to its destination's own page
 //! builder, and Velox's `PartitionedOutput`, which copies each destination's rows into a vector
 //! of its own.
 
 use crate::common::require_one_child;
-use crate::execution_plans::uncoalesced;
+use crate::execution_plans::shuffle_bound::{Bound, Queued, Turn, task_buffer_bytes};
+use crate::execution_plans::{batch_bytes, message_bytes_for, uncoalesced};
 use arrow_select::dictionary::garbage_collect_any_dictionary;
 use datafusion::arrow::array::{
     ArrayRef, AsArray, RecordBatch, RecordBatchOptions, UInt32Array, new_null_array,
@@ -68,9 +74,12 @@ const NAME: &str = "ShuffleHeadExec";
 const ROW_COLUMN: &str = "__shuffle_head_row";
 
 /// `head` as it runs on a worker: an unordered hash or range [RepartitionExec] becomes a
-/// [ShuffleHeadExec]; any other [RepartitionExec] runs without DataFusion's coalescer
-/// ([uncoalesced]); any other head as it is.
-pub(crate) fn producer_head(head: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
+/// [ShuffleHeadExec], `bounded` or not; any other [RepartitionExec] runs without DataFusion's
+/// coalescer ([uncoalesced]); any other head as it is.
+pub(crate) fn producer_head(
+    head: Arc<dyn ExecutionPlan>,
+    bounded: bool,
+) -> Result<Arc<dyn ExecutionPlan>> {
     let Some(repartition) = head.downcast_ref::<RepartitionExec>() else {
         return Ok(head);
     };
@@ -81,7 +90,7 @@ pub(crate) fn producer_head(head: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn Exec
     if repartition.preserve_order() || !routed {
         return uncoalesced(head);
     }
-    Ok(Arc::new(ShuffleHeadExec::new(repartition)))
+    Ok(Arc::new(ShuffleHeadExec::new(repartition, bounded)))
 }
 
 pub(crate) struct ShuffleHeadExec {
@@ -90,6 +99,7 @@ pub(crate) struct ShuffleHeadExec {
     properties: Arc<PlanProperties>,
     metrics: ExecutionPlanMetricsSet,
     state: Mutex<HeadState>,
+    bounded: bool,
 }
 
 enum HeadState {
@@ -103,6 +113,7 @@ enum HeadState {
 struct Started {
     queues: Vec<Option<Queue>>,
     tasks: Arc<Vec<SpawnedTask<()>>>,
+    bound: Option<Arc<Bound>>,
 }
 
 /// One output's batches: in memory or a marker for the next batch of its spill channel.
@@ -112,20 +123,22 @@ struct Queue {
 }
 
 enum Item {
-    /// A batch and its part of its input task's reservation, freed when it leaves.
-    Memory(RecordBatch, MemoryReservation),
+    /// A batch and its part of its input task's reservation, freed when it leaves, and its bytes
+    /// counted against a bounded head's bound while it is queued for an output a stream reads.
+    Memory(RecordBatch, MemoryReservation, Option<Queued>),
     Spilled,
     Failed(Arc<DataFusionError>),
 }
 
 impl ShuffleHeadExec {
-    fn new(repartition: &RepartitionExec) -> Self {
+    fn new(repartition: &RepartitionExec, bounded: bool) -> Self {
         Self {
             input: Arc::clone(repartition.input()),
             partitioning: repartition.partitioning().clone(),
             properties: Arc::clone(repartition.properties()),
             metrics: ExecutionPlanMetricsSet::new(),
             state: Mutex::new(HeadState::Idle),
+            bounded,
         }
     }
 
@@ -157,13 +170,18 @@ impl ShuffleHeadExec {
         }
         let routing = Routing::try_new(&self.partitioning, &self.input.schema())?;
         let inputs = self.input.output_partitioning().partition_count();
+        let chunk_bytes = message_bytes_for(inputs, outputs);
+        let bound = match self.bounded {
+            true => Some(Arc::new(Bound::new(task_buffer_bytes(context)?, outputs))),
+            false => None,
+        };
         let mut tasks = Vec::with_capacity(inputs);
         for input in 0..inputs {
             let metrics = InputMetrics::new(input, &self.metrics);
             let timer = metrics.fetch_time.timer();
             let stream = self.input.execute(input, Arc::clone(context))?;
             timer.done();
-            let splitter = routing.splitter(metrics.repartition_time.clone())?;
+            let splitter = routing.splitter(metrics.repartition_time.clone(), chunk_bytes)?;
             let outputs = senders
                 .iter()
                 .zip(&writers)
@@ -175,7 +193,12 @@ impl ShuffleHeadExec {
             let reservation = MemoryConsumer::new(format!("{NAME}[{input}]"))
                 .with_can_spill(true)
                 .register(context.memory_pool());
-            let task = SpawnedTask::spawn(pull(stream, splitter, outputs, reservation, metrics));
+            let outputs = Outputs {
+                outputs,
+                reservation,
+                bound: bound.clone(),
+            };
+            let task = SpawnedTask::spawn(pull(stream, splitter, outputs, metrics));
             tasks.push(SpawnedTask::spawn(finish(task, senders.clone())));
         }
         // The queues end once every input task, and the task waiting on it, has dropped its
@@ -183,6 +206,7 @@ impl ShuffleHeadExec {
         Ok(Started {
             queues,
             tasks: Arc::new(tasks),
+            bound,
         })
     }
 }
@@ -242,10 +266,11 @@ impl Routing {
         })
     }
 
-    /// One input task's router. A range partitioner takes its keys' types from the schema
-    /// (`try_new_range_partitioner`); `BatchPartitioner::try_new` would take them from the
-    /// split points and panic on ones it can't type.
-    fn splitter(&self, timer: Time) -> Result<Splitter> {
+    /// One input task's router, copying each output's rows in chunks of about `chunk_bytes`. A
+    /// range partitioner takes its keys' types from the schema (`try_new_range_partitioner`);
+    /// `BatchPartitioner::try_new` would take them from the split points and panic on ones it
+    /// can't type.
+    fn splitter(&self, timer: Time, chunk_bytes: usize) -> Result<Splitter> {
         let partitioner = match &self.partitioning {
             Partitioning::Hash(exprs, outputs) => {
                 BatchPartitioner::new_hash_partitioner(exprs.clone(), *outputs, timer.clone())?
@@ -259,6 +284,7 @@ impl Routing {
             routing: self.clone(),
             partitioner,
             timer,
+            chunk_bytes,
         })
     }
 }
@@ -267,6 +293,7 @@ struct Splitter {
     routing: Routing,
     partitioner: BatchPartitioner,
     timer: Time,
+    chunk_bytes: usize,
 }
 
 /// One output's rows of an input batch, in buffers of their own, and the bytes they hold.
@@ -294,6 +321,7 @@ impl Splitter {
         let options = RecordBatchOptions::new().with_row_count(Some(rows));
         let routed =
             RecordBatch::try_new_with_options(Arc::clone(&self.routing.schema), columns, &options)?;
+        let chunk_rows = (rows.saturating_mul(self.chunk_bytes) / batch_bytes(batch).max(1)).max(1);
         let mut parts = Vec::new();
         for routed in self.partitioner.partition_iter(routed)? {
             let (output, routed) = routed?;
@@ -304,15 +332,20 @@ impl Splitter {
             else {
                 return internal_err!("{NAME}: routed rows without their row numbers");
             };
-            let timer = self.timer.timer();
-            let batch = owned(batch, ids)?;
-            timer.done();
-            let bytes = batch.get_array_memory_size();
-            parts.push(Part {
-                output,
-                batch,
-                bytes,
-            });
+            let mut at = 0;
+            while at < ids.len() {
+                let chunk = ids.slice(at, chunk_rows.min(ids.len() - at));
+                at += chunk.len();
+                let timer = self.timer.timer();
+                let batch = owned(batch, &chunk)?;
+                timer.done();
+                let bytes = batch.get_array_memory_size();
+                parts.push(Part {
+                    output,
+                    batch,
+                    bytes,
+                });
+            }
         }
         Ok(parts)
     }
@@ -399,12 +432,13 @@ impl InputMetrics {
 async fn pull(
     mut input: SendableRecordBatchStream,
     mut splitter: Splitter,
-    mut outputs: Vec<Output>,
-    reservation: MemoryReservation,
+    mut outputs: Outputs,
     metrics: InputMetrics,
 ) -> Result<()> {
-    let mut until_yield = outputs.len();
-    while outputs.iter().any(Output::is_open) {
+    // However the task ends, a task waiting on the bound may take the room it leaves.
+    let _turn = outputs.bound.clone().map(Turn);
+    let mut until_yield = outputs.outputs.len();
+    while outputs.outputs.iter().any(Output::is_open) {
         let timer = metrics.fetch_time.timer();
         let next = input.next().await;
         timer.done();
@@ -415,13 +449,17 @@ async fn pull(
             continue;
         }
         let parts = splitter.split(&batch)?;
+        // As RepartitionExec's, the time to send includes waiting for the consumers.
         let timer = metrics.send_time.timer();
-        send(parts, &mut outputs, &reservation)?;
+        outputs.send(parts)?;
+        if let Some(bound) = &outputs.bound {
+            bound.after_queueing().await;
+        }
         timer.done();
         // As RepartitionExec does: an input that is always ready would never let others run.
         if until_yield == 0 {
             tokio::task::yield_now().await;
-            until_yield = outputs.len();
+            until_yield = outputs.outputs.len();
         } else {
             until_yield -= 1;
         }
@@ -429,23 +467,38 @@ async fn pull(
     Ok(())
 }
 
-/// Queues an input batch's `parts` in memory under one reservation, or spills every one of them
-/// when the pool refuses it.
-fn send(parts: Vec<Part>, outputs: &mut [Output], reservation: &MemoryReservation) -> Result<()> {
-    let bytes = parts.iter().map(|part| part.bytes).sum();
-    let in_memory = reservation.try_grow(bytes).is_ok();
-    for part in parts {
-        let count = outputs.len();
-        let Some(output) = outputs.get_mut(part.output) else {
-            return internal_err!("{NAME} routed rows to output {} of {count}", part.output);
-        };
-        if in_memory {
-            output.send(Item::Memory(part.batch, reservation.split(part.bytes)));
-        } else {
-            output.spill(&part.batch)?;
+/// An input task's handles on every output, the reservation its queued batches are split from,
+/// and the head's bound if it has one.
+struct Outputs {
+    outputs: Vec<Output>,
+    reservation: MemoryReservation,
+    bound: Option<Arc<Bound>>,
+}
+
+impl Outputs {
+    /// Queues an input batch's `parts` in memory under one reservation, or spills every one of
+    /// them when the pool refuses it.
+    fn send(&mut self, parts: Vec<Part>) -> Result<()> {
+        let bytes = parts.iter().map(|part| part.bytes).sum();
+        let in_memory = self.reservation.try_grow(bytes).is_ok();
+        let count = self.outputs.len();
+        for part in parts {
+            let Some(output) = self.outputs.get_mut(part.output) else {
+                return internal_err!("{NAME} routed rows to output {} of {count}", part.output);
+            };
+            if in_memory {
+                let reservation = self.reservation.split(part.bytes);
+                let queued = self
+                    .bound
+                    .as_ref()
+                    .and_then(|bound| bound.queue(part.output, part.bytes));
+                output.send(Item::Memory(part.batch, reservation, queued));
+            } else {
+                output.spill(&part.batch)?;
+            }
         }
+        Ok(())
     }
-    Ok(())
 }
 
 /// Waits for an input task and, if it failed or panicked, fails every output with its error, so
@@ -482,8 +535,10 @@ impl OutputStream {
                 })));
             }
             match ready!(self.queue.receiver.poll_recv(cx)) {
-                // Its part of the reservation is freed as it leaves.
-                Some(Item::Memory(batch, _reservation)) => return Poll::Ready(Some(Ok(batch))),
+                // Its part of the reservation is freed, and its bytes leave the bound, as it leaves.
+                Some(Item::Memory(batch, _reservation, _queued)) => {
+                    return Poll::Ready(Some(Ok(batch)));
+                }
                 Some(Item::Spilled) => self.reading_spill = true,
                 Some(Item::Failed(error)) => {
                     return Poll::Ready(Some(Err(DataFusionError::from(&error))));
@@ -559,7 +614,7 @@ impl ExecutionPlan for ShuffleHeadExec {
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let input = require_one_child(children)?;
         let repartition = RepartitionExec::try_new(input, self.partitioning.clone())?;
-        Ok(Arc::new(Self::new(&repartition)))
+        Ok(Arc::new(Self::new(&repartition, self.bounded)))
     }
 
     fn execute(
@@ -585,6 +640,9 @@ impl ExecutionPlan for ShuffleHeadExec {
         let Some(queue) = started.queues.get_mut(partition).and_then(Option::take) else {
             return internal_err!("{NAME}: output {partition} executed twice or out of range");
         };
+        if let Some(bound) = &started.bound {
+            bound.mark_read(partition);
+        }
         Ok(Box::pin(OutputStream {
             schema: self.schema(),
             queue,
@@ -600,220 +658,4 @@ impl ExecutionPlan for ShuffleHeadExec {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use datafusion::arrow::array::{Int64Array, StringArray, StringViewArray};
-    use datafusion::arrow::datatypes::Int64Type;
-    use datafusion::common::ScalarValue;
-    use datafusion::datasource::memory::MemorySourceConfig;
-    use datafusion::execution::runtime_env::RuntimeEnvBuilder;
-    use datafusion::physical_expr::expressions::col;
-    use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr, RangePartitioning, SplitPoint};
-    use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
-    use datafusion::physical_plan::streaming::{PartitionStream, StreamingTableExec};
-    use datafusion::prelude::{SessionConfig, SessionContext};
-
-    /// `count` rows from `first` on: an id; a hash, the id mod 100; a key, null on every fifth
-    /// row; a number, null on every third; and a `width`-byte string, as a view.
-    fn rows(first: i64, count: usize, width: usize) -> RecordBatch {
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("id", DataType::Int64, false),
-            Field::new("h", DataType::UInt32, false),
-            Field::new("k", DataType::Utf8, true),
-            Field::new("d", DataType::Int64, true),
-            Field::new("s", DataType::Utf8View, false),
-        ]));
-        let ids: Vec<i64> = (first..first + count as i64).collect();
-        let hashes = UInt32Array::from_iter_values(ids.iter().map(|id| (id % 100) as u32));
-        let keys = StringArray::from_iter(
-            ids.iter()
-                .map(|id| (id % 5 != 0).then(|| format!("k{}", id % 7))),
-        );
-        let numbers = Int64Array::from_iter(ids.iter().map(|id| (id % 3 != 0).then_some(id % 11)));
-        let strings =
-            StringViewArray::from_iter_values(ids.iter().map(|id| format!("{id:0width$}")));
-        let columns: Vec<ArrayRef> = vec![
-            Arc::new(Int64Array::from(ids)),
-            Arc::new(hashes),
-            Arc::new(keys),
-            Arc::new(numbers),
-            Arc::new(strings),
-        ];
-        RecordBatch::try_new(schema, columns).unwrap()
-    }
-
-    /// Ids 0 to 199 in two input partitions.
-    fn input(width: usize) -> (Arc<dyn ExecutionPlan>, SchemaRef) {
-        let (first, second) = (rows(0, 100, width), rows(100, 100, width));
-        let schema = first.schema();
-        let input: Arc<dyn ExecutionPlan> = MemorySourceConfig::try_new_exec(
-            &[vec![first], vec![second]],
-            Arc::clone(&schema),
-            None,
-        )
-        .unwrap();
-        (input, schema)
-    }
-
-    /// The head that runs in place of `repartition`; the tests fail if it is not this head.
-    fn head(input: Arc<dyn ExecutionPlan>, partitioning: Partitioning) -> Arc<dyn ExecutionPlan> {
-        let repartition = RepartitionExec::try_new(input, partitioning).unwrap();
-        let head = producer_head(Arc::new(repartition)).unwrap();
-        assert_eq!(head.name(), NAME);
-        head
-    }
-
-    /// Each output partition's ids, sorted, reading the partitions one after another.
-    async fn ids_by_partition(
-        plan: &Arc<dyn ExecutionPlan>,
-        ctx: &Arc<TaskContext>,
-    ) -> Vec<Vec<i64>> {
-        let mut partitions = Vec::new();
-        for partition in 0..plan.output_partitioning().partition_count() {
-            let mut stream = plan.execute(partition, Arc::clone(ctx)).unwrap();
-            let mut ids = Vec::new();
-            while let Some(batch) = stream.next().await {
-                let batch = batch.unwrap();
-                ids.extend(
-                    batch
-                        .column(0)
-                        .as_primitive::<Int64Type>()
-                        .values()
-                        .iter()
-                        .copied(),
-                );
-            }
-            ids.sort_unstable();
-            partitions.push(ids);
-        }
-        partitions
-    }
-
-    /// Consumers rely on every row reaching the partition DataFusion's own repartition sends it
-    /// to: a keyed write's sort and writer own the rows of their range or hash.
-    async fn assert_routed_as_repartition_exec(partitioning: Partitioning) {
-        let (input, _) = input(20);
-        let ctx = SessionContext::new().task_ctx();
-        let repartition: Arc<dyn ExecutionPlan> =
-            Arc::new(RepartitionExec::try_new(Arc::clone(&input), partitioning.clone()).unwrap());
-        let want = ids_by_partition(&repartition, &ctx).await;
-        let got = ids_by_partition(&head(input, partitioning), &ctx).await;
-        assert_eq!(got, want);
-        assert_eq!(got.iter().map(Vec::len).sum::<usize>(), 200);
-    }
-
-    #[tokio::test]
-    async fn a_hash_shuffle_routes_each_row_as_repartition_exec_does() {
-        let (_, schema) = input(20);
-        let keys = vec![col("k", &schema).unwrap(), col("d", &schema).unwrap()];
-        assert_routed_as_repartition_exec(Partitioning::Hash(keys, 7)).await;
-    }
-
-    /// A keyed write cuts its ranges at (hash, NULL, NULL), before every row of the hash; rows
-    /// at a cut's hash with null keys equal the cut (ids 50 and 150 have hash 50; 150 has both
-    /// keys null).
-    #[tokio::test]
-    async fn a_range_shuffle_cut_at_hash_null_null_routes_each_row_as_repartition_exec_does() {
-        let (_, schema) = input(20);
-        let ordering = LexOrdering::new(
-            ["h", "k", "d"].map(|name| PhysicalSortExpr::new_default(col(name, &schema).unwrap())),
-        )
-        .unwrap();
-        let cut = |hash: u32| {
-            SplitPoint::new(vec![
-                ScalarValue::UInt32(Some(hash)),
-                ScalarValue::Utf8(None),
-                ScalarValue::Int64(None),
-            ])
-        };
-        let range = RangePartitioning::try_new(ordering, vec![cut(25), cut(50), cut(75)]).unwrap();
-        assert_routed_as_repartition_exec(Partitioning::Range(range)).await;
-    }
-
-    /// Under a pool that refuses every input batch's outputs (about 1 MiB each), and one that
-    /// holds one of the two, every row still arrives once, the spilled ones read back from disk,
-    /// and reading the outputs one after another does not hang.
-    #[tokio::test]
-    async fn under_a_tight_pool_every_row_arrives_once() {
-        for limit in [1, 1536 * 1024] {
-            let (input, schema) = input(10 * 1024);
-            let hash = Partitioning::Hash(vec![col("id", &schema).unwrap()], 5);
-            let runtime = RuntimeEnvBuilder::new()
-                .with_memory_limit(limit, 1.0)
-                .build_arc()
-                .unwrap();
-            let ctx = SessionContext::new_with_config_rt(SessionConfig::new(), runtime).task_ctx();
-            let mut ids = ids_by_partition(&head(input, hash), &ctx).await.concat();
-            ids.sort_unstable();
-            assert_eq!(ids, (0..200).collect::<Vec<i64>>(), "limit {limit}");
-        }
-    }
-
-    /// A consumer holds, and reserves, what it receives: each output batch holds about its own
-    /// rows' bytes, not the input batch it was cut from (a slice of 6 of 100 rows of 10 KiB would
-    /// hold the whole 1 MiB).
-    #[tokio::test]
-    async fn each_output_batch_holds_only_its_own_rows() {
-        let parent = rows(0, 100, 10 * 1024);
-        let per_row = parent.get_array_memory_size() / parent.num_rows();
-        let (input, schema) = input(10 * 1024);
-        let hash = Partitioning::Hash(vec![col("id", &schema).unwrap()], 16);
-        let head = head(input, hash);
-        let ctx = SessionContext::new().task_ctx();
-        let mut rows_seen = 0;
-        for partition in 0..16 {
-            let mut stream = head.execute(partition, Arc::clone(&ctx)).unwrap();
-            while let Some(batch) = stream.next().await {
-                let batch = batch.unwrap();
-                let held = batch.get_array_memory_size();
-                let own = 2 * per_row * batch.num_rows() + 4096;
-                assert!(held <= own, "{held} bytes for {} rows", batch.num_rows());
-                rows_seen += batch.num_rows();
-            }
-        }
-        assert_eq!(rows_seen, 200);
-    }
-
-    /// An input that yields one batch, then fails.
-    #[derive(Debug)]
-    struct Failing(SchemaRef);
-
-    impl PartitionStream for Failing {
-        fn schema(&self) -> &SchemaRef {
-            &self.0
-        }
-
-        fn execute(&self, _: Arc<TaskContext>) -> SendableRecordBatchStream {
-            let items = vec![Ok(rows(0, 10, 8)), internal_err!("the input failed")];
-            let stream = futures::stream::iter(items);
-            Box::pin(RecordBatchStreamAdapter::new(Arc::clone(&self.0), stream))
-        }
-    }
-
-    /// A consumer must see the producer's failure, not a short stream it would take for all rows.
-    #[tokio::test]
-    async fn an_input_error_reaches_every_output() {
-        let schema = rows(0, 1, 8).schema();
-        let failing: Arc<dyn PartitionStream> = Arc::new(Failing(Arc::clone(&schema)));
-        let input = StreamingTableExec::try_new(
-            Arc::clone(&schema),
-            vec![failing],
-            None,
-            vec![],
-            false,
-            None,
-        )
-        .unwrap();
-        let hash = Partitioning::Hash(vec![col("id", &schema).unwrap()], 4);
-        let head = head(Arc::new(input), hash);
-        let ctx = SessionContext::new().task_ctx();
-        for partition in 0..4 {
-            let mut stream = head.execute(partition, Arc::clone(&ctx)).unwrap();
-            let mut failed = false;
-            while let Some(batch) = stream.next().await {
-                failed |= batch.is_err();
-            }
-            assert!(failed, "output {partition} ended without the input's error");
-        }
-    }
-}
+mod tests;

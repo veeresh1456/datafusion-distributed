@@ -283,6 +283,9 @@ pub struct RepartitionExecHead {
     /// Whether the producer must preserve its input's output ordering.
     #[prost(bool, tag = "2")]
     pub preserve_order: bool,
+    /// Whether each producer task's queued outputs are bounded.
+    #[prost(bool, tag = "3")]
+    pub bounded: bool,
 }
 /// A key that uniquely identifies a task in a query.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]

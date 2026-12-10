@@ -46,6 +46,8 @@ pub enum ProducerHead {
         partitioning: MaybeEncoded<Partitioning>,
         /// Whether the producer must preserve its input's output ordering.
         preserve_order: bool,
+        /// Whether each producer task's queued outputs are bounded (`ShuffleHeadExec`).
+        bounded: bool,
     },
 }
 
@@ -79,12 +81,19 @@ impl ProducerHead {
             Self::RepartitionExec {
                 partitioning,
                 preserve_order,
+                bounded,
             } => Self::RepartitionExec {
                 partitioning: MaybeEncoded::Decoded(partitioning.decode(schema, ctx)?),
                 preserve_order,
+                bounded,
             },
             v => v,
         })
+    }
+
+    /// Whether the head bounds each producer task's queued outputs.
+    pub(crate) fn bounded(&self) -> bool {
+        matches!(self, Self::RepartitionExec { bounded: true, .. })
     }
 
     /// Ensures the head of the provided plan complies with the passed [ProducerHead] definition. This
@@ -106,6 +115,7 @@ impl ProducerHead {
             ProducerHead::RepartitionExec {
                 partitioning,
                 preserve_order,
+                ..
             } => {
                 let repartition = RepartitionExec::try_new(input, partitioning.try_decoded()?)?;
                 Arc::new(if preserve_order {

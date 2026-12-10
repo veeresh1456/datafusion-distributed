@@ -122,6 +122,7 @@ impl PhysicalExtensionCodec for DistributedCodec {
                 two_phase,
                 salt,
                 ordering,
+                bounded_producer,
             }) => {
                 let schema: Schema = schema
                     .as_ref()
@@ -166,12 +167,14 @@ impl PhysicalExtensionCodec for DistributedCodec {
                 } else {
                     ShuffleMode::Direct
                 };
-                Ok(Arc::new(new_network_hash_shuffle_exec(
+                let mut shuffle = new_network_hash_shuffle_exec(
                     partitioning,
                     equivalence_properties,
                     parse_stage_proto(input_stage, inputs, dynamic_filter_anchors)?,
                     mode,
-                )))
+                );
+                shuffle.bounded_producer = bounded_producer;
+                Ok(Arc::new(shuffle))
             }
             DistributedExecNode::NetworkCoalesceTasks(NetworkCoalesceExecProto {
                 schema,
@@ -395,6 +398,7 @@ impl PhysicalExtensionCodec for DistributedCodec {
                 two_phase,
                 salt,
                 ordering,
+                bounded_producer: node.bounded_producer,
             };
 
             let wrapper = DistributedExecProto {
@@ -688,6 +692,9 @@ pub struct NetworkShuffleExecProto {
     /// Sort expressions preserved across tasks and used by workers to sort-merge streams.
     #[prost(message, repeated, tag = "7")]
     ordering: Vec<protobuf::PhysicalSortExprNode>,
+    /// Whether each producer task's queued outputs are bounded.
+    #[prost(bool, tag = "8")]
+    bounded_producer: bool,
 }
 
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -771,6 +778,7 @@ fn new_network_hash_shuffle_exec(
         worker_connections: WorkerConnectionPool::new(input_stage.task_count()),
         input_stage,
         mode,
+        bounded_producer: false,
     }
 }
 

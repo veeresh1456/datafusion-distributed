@@ -26,6 +26,11 @@ use uuid::Uuid;
 
 pub const PRODUCER_SALT_DEFAULT: u64 = 0x517cc1b727220a95;
 
+/// The most bytes a consumer coalesces into one batch for the operators above it, as well as
+/// `batch_size` rows: wide rows make a `batch_size` batch tens of MB (58 MB at 57 KB rows) for
+/// each partition. Peer: Velox's `preferred_output_batch_bytes` (10 MB).
+const CONSUMER_BATCH_BYTES: usize = 10 << 20;
+
 /// Routing strategy between producer and consumer stages.
 #[derive(Debug, Clone)]
 pub enum ShuffleMode {
@@ -128,6 +133,8 @@ pub struct NetworkShuffleExec {
     pub(crate) input_stage: Stage,
     pub(crate) worker_connections: WorkerConnectionPool,
     pub(crate) mode: ShuffleMode,
+    /// Whether each producer task's queued outputs are bounded (`ShuffleHeadExec`).
+    pub(crate) bounded_producer: bool,
 }
 
 impl NetworkShuffleExec {
@@ -172,7 +179,25 @@ impl NetworkShuffleExec {
             worker_connections: WorkerConnectionPool::new(input_stage.task_count()),
             input_stage,
             mode: ShuffleMode::Direct,
+            bounded_producer: false,
         }
+    }
+
+    /// This shuffle with each producer task's queued outputs bounded: a producer waits for its
+    /// consumers once its read outputs hold one partition's part of its memory pool. Only for a
+    /// shuffle whose every consumer reads all its partitions to their end at once, and never
+    /// one partition only after another ends: a producer waiting on a partition nobody reads
+    /// would never be woken.
+    pub fn with_bounded_producer(&self) -> Self {
+        Self {
+            bounded_producer: true,
+            ..self.clone()
+        }
+    }
+
+    /// Whether [Self::with_bounded_producer] set this shuffle's producers' bound.
+    pub fn bounded_producer(&self) -> bool {
+        self.bounded_producer
     }
 
     /// Returns a copy of this node switched to [ShuffleMode::TwoPhase]. The advertised
@@ -194,6 +219,7 @@ impl NetworkShuffleExec {
             mode: ShuffleMode::TwoPhase {
                 salt: PRODUCER_SALT_DEFAULT,
             },
+            bounded_producer: self.bounded_producer,
         }
     }
 
@@ -207,7 +233,9 @@ impl NetworkShuffleExec {
             r_exec.partitioning(),
             Partitioning::Hash(_, _) | Partitioning::Range(_)
         ) {
-            return plan_err!("The input of a NetworkShuffleExec must be hash or range partitioned");
+            return plan_err!(
+                "The input of a NetworkShuffleExec must be hash or range partitioned"
+            );
         }
 
         let input_properties = Arc::clone(input.properties());
@@ -253,6 +281,7 @@ impl NetworkBoundary for NetworkShuffleExec {
         Ok(ProducerHead::RepartitionExec {
             partitioning: MaybeEncoded::Decoded(partitioning),
             preserve_order: self.properties.output_ordering().is_some(),
+            bounded: self.bounded_producer,
         })
     }
 }
@@ -386,7 +415,7 @@ impl ExecutionPlan for NetworkShuffleExec {
         let Some(ordering) = ordering else {
             // The producers send batches of at most a shuffle batch's bytes (`ShuffleBatches`);
             // the operators above get `batch_size` rows again, as the producers' coalescers made
-            // them.
+            // them, or [CONSUMER_BATCH_BYTES] if fewer rows hold that.
             let input = match streams.len() {
                 1 => streams.remove(0),
                 _ => Box::pin(RecordBatchStreamAdapter::new(
@@ -396,7 +425,7 @@ impl ExecutionPlan for NetworkShuffleExec {
             };
             return Ok(Box::pin(ShuffleBatches::new(
                 input,
-                usize::MAX,
+                CONSUMER_BATCH_BYTES,
                 batch_size,
                 reservation,
             )));

@@ -238,6 +238,7 @@ impl ShuffleFixture {
                 mode: ShuffleMode::TwoPhase {
                     salt: PRODUCER_SALT_DEFAULT,
                 },
+                bounded_producer: false,
             };
             let task_ctx = Arc::new(task_ctx_with_extension(
                 &self.task_ctx,

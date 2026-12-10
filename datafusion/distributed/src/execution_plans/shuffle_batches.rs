@@ -48,7 +48,13 @@ pub(crate) fn message_bytes(head: &Arc<dyn ExecutionPlan>) -> usize {
     let inputs = head.children().first().map_or(outputs, |input| {
         input.output_partitioning().partition_count()
     });
-    (PARTITIONING_BYTES_PER_INPUT.saturating_mul(inputs) / outputs).clamp(1, MAX_MESSAGE_BYTES)
+    message_bytes_for(inputs, outputs)
+}
+
+/// [message_bytes] of a head with `inputs` input partitions and `outputs` outputs.
+pub(crate) fn message_bytes_for(inputs: usize, outputs: usize) -> usize {
+    (PARTITIONING_BYTES_PER_INPUT.saturating_mul(inputs) / outputs.max(1))
+        .clamp(1, MAX_MESSAGE_BYTES)
 }
 
 /// `head` with DataFusion's per-output coalescer turned off when it is an unordered
@@ -119,7 +125,11 @@ impl ShuffleBatches {
     fn push(&mut self, batch: RecordBatch) -> Result<()> {
         // A producer copies a batch that pins its parent before reserving it, so what it holds is
         // what it reserves; a wide batch's slices are compacted again as they leave.
-        let batch = if self.compact { compacted(batch)? } else { batch };
+        let batch = if self.compact {
+            compacted(batch)?
+        } else {
+            batch
+        };
         let (rows, bytes) = (batch.num_rows(), batch_bytes(&batch));
         if rows == 0 {
             return Ok(());
@@ -166,7 +176,7 @@ impl ShuffleBatches {
 /// The bytes `batch`'s own rows hold. DataFusion cuts a hash or range repartition's outputs as
 /// slices of one reordered batch, and `get_array_memory_size` counts a slice's whole parent
 /// buffers: every output of an input batch would reserve the whole batch.
-fn batch_bytes(batch: &RecordBatch) -> usize {
+pub(crate) fn batch_bytes(batch: &RecordBatch) -> usize {
     batch
         .columns()
         .iter()
@@ -184,7 +194,9 @@ pub(crate) fn compacted(batch: RecordBatch) -> Result<RecordBatch> {
         .map(compact_column)
         .collect::<Result<Vec<_>>>()?;
     let options = RecordBatchOptions::new().with_row_count(Some(rows));
-    Ok(RecordBatch::try_new_with_options(schema, columns, &options)?)
+    Ok(RecordBatch::try_new_with_options(
+        schema, columns, &options,
+    )?)
 }
 
 fn compact_column(array: ArrayRef) -> Result<ArrayRef> {

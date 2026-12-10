@@ -222,6 +222,8 @@ message RepartitionExecHead {
   bytes partitioning = 1;
   // Whether the producer must preserve its input's output ordering.
   bool preserve_order = 2;
+  // Whether each producer task's queued outputs are bounded.
+  bool bounded = 3;
 }
 
 // A key that uniquely identifies a task in a query.
