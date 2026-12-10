@@ -376,6 +376,33 @@ async fn a_bounded_producer_waits_for_its_held_consumers_and_every_row_arrives_o
     assert_eq!(read_all(streams).await, all_ids());
 }
 
+/// With no consumer reading yet, a bounded producer stops at its bound; an unbounded one reads its
+/// whole input into queues that can't spill (4.6-5.6 GB a node at the 1M-row upsert, wynd-db
+/// review-l). Deterministic: the input tells when it ends, the bound when a producer waits, and
+/// 32 batches are far past the bound, so only one of the two can happen first.
+#[tokio::test]
+async fn with_no_consumer_reading_a_bounded_producer_stops_at_its_bound() {
+    let (input, schema, _near, input_ended) = paced(false);
+    let head = head_of(
+        input,
+        Partitioning::Hash(vec![col("id", &schema).unwrap()], 2),
+        true,
+    );
+    let ctx = bounded_ctx();
+    let streams: Vec<_> = (0..2)
+        .map(|p| head.execute(p, Arc::clone(&ctx)).unwrap())
+        .collect();
+    tokio::select! {
+        biased;
+        _ = crate::execution_plans::shuffle_bound::WAITING.notified() => {}
+        _ = input_ended => panic!("the producer read its whole input with no consumer reading"),
+    }
+    // The bound and the one batch past it, each counted with its arrays' overhead.
+    let held = ctx.memory_pool().reserved();
+    assert!(held <= 2 * BOUND, "{held} bytes queued");
+    assert_eq!(read_all(streams).await, all_ids());
+}
+
 /// A statement cancelled, or past its deadline, while its producer waits on the bound drops its
 /// plan and streams: the producer's input tasks must end, not wait for consumers that are gone.
 #[tokio::test]

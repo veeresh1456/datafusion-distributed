@@ -37,6 +37,11 @@ pub(crate) fn task_buffer_bytes(ctx: &TaskContext) -> Result<usize> {
     })
 }
 
+/// Tests: told each time an input task starts waiting on a bound (nextest runs each test in a
+/// process of its own).
+#[cfg(test)]
+pub(crate) static WAITING: Notify = Notify::const_new();
+
 pub(crate) struct Bound {
     limit: usize,
     queued: AtomicUsize,
@@ -93,6 +98,8 @@ impl Bound {
             if self.has_room() {
                 return;
             }
+            #[cfg(test)]
+            WAITING.notify_one();
             turn.await;
         }
     }
