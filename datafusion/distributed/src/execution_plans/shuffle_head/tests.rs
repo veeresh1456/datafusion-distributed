@@ -386,7 +386,7 @@ async fn with_no_consumer_reading_a_bounded_producer_stops_at_its_bound() {
     let head = head_of(
         input,
         Partitioning::Hash(vec![col("id", &schema).unwrap()], 2),
-        true,
+        false,
     );
     let ctx = bounded_ctx();
     let streams: Vec<_> = (0..2)
