@@ -61,12 +61,8 @@ impl Worker {
             let stream_schema = plan.schema();
             let stream = Box::pin(RecordBatchStreamAdapter::new(stream_schema, stream));
 
-            streams.push(Box::pin(ShuffleBatches::new(
-                stream,
-                bytes,
-                batch_size,
-                reservation.new_empty(),
-            )) as _);
+            let batches = ShuffleBatches::new(stream, bytes, batch_size, reservation.new_empty());
+            streams.push(Box::pin(batches.compacting()) as _);
         }
         Ok((streams, task_ctx))
     }

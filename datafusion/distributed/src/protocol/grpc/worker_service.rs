@@ -17,9 +17,7 @@ use crate::worker::CoordinatorChannelResult;
 use arrow_flight::FlightData;
 use arrow_flight::encode::{DictionaryHandling, FlightDataEncoder, FlightDataEncoderBuilder};
 use arrow_flight::error::FlightError;
-use arrow_select::dictionary::garbage_collect_any_dictionary;
 use async_trait::async_trait;
-use datafusion::arrow::array::{Array, AsArray, RecordBatch, RecordBatchOptions};
 use datafusion::arrow::datatypes::Schema;
 use datafusion::arrow::ipc::CompressionType;
 use datafusion::arrow::ipc::writer::IpcWriteOptions;
@@ -466,45 +464,12 @@ fn build_flight_data_stream(
         .with_max_flight_data_size(usize::MAX)
         .build(
             stream
-                // Apply garbage collection of dictionary and view arrays before sending over the network
-                .and_then(|rb| std::future::ready(garbage_collect_arrays(rb)))
+                // A producer's batches leave `ShuffleBatches` compacted; any other batch that
+                // pins far more than its rows' bytes is compacted here, so only those are sent.
+                .and_then(|rb| std::future::ready(crate::execution_plans::compacted(rb)))
                 .map_err(|err| FlightError::Tonic(Box::new(datafusion_error_to_tonic_status(err)))),
         );
     Ok(stream)
-}
-
-/// Garbage collects values sub-arrays.
-///
-/// We apply this before sending RecordBatches over the network to avoid sending
-/// values that are not referenced by any dictionary keys or buffers that are not used.
-///
-/// Unused values can arise from operations such as filtering, where
-/// some keys may no longer be referenced in the filtered result.
-fn garbage_collect_arrays(
-    batch: RecordBatch,
-) -> datafusion::common::Result<RecordBatch, DataFusionError> {
-    let (schema, arrays, row_count) = batch.into_parts();
-
-    let arrays = arrays
-        .into_iter()
-        .map(|array| {
-            if let Some(array) = array.as_any_dictionary_opt() {
-                garbage_collect_any_dictionary(array)
-            } else if let Some(array) = array.as_string_view_opt() {
-                Ok(Arc::new(array.gc()) as Arc<dyn Array>)
-            } else if let Some(array) = array.as_binary_view_opt() {
-                Ok(Arc::new(array.gc()) as Arc<dyn Array>)
-            } else {
-                Ok(array)
-            }
-        })
-        .collect::<datafusion::common::Result<Vec<_>, _>>()?;
-
-    Ok(RecordBatch::try_new_with_options(
-        schema,
-        arrays,
-        &RecordBatchOptions::new().with_row_count(Some(row_count)),
-    )?)
 }
 
 /// Refuses a call whose task key headers do not name the [TaskKey] decoded from its body, so a

@@ -88,7 +88,7 @@ tonic-prost = "0.14.2"
 
 # grpc-specific features
 arrow-flight = { version = "60", optional = true }
-arrow-select = { version = "60", optional = true }
+arrow-select = { version = "60" }
 arrow-ipc = { version = "60", features = ["zstd"], optional = true }
 tonic = { version = "0.14.1", features = ["transport"], optional = true }
 tower = { version = "0.5.2", optional = true }
@@ -110,7 +110,6 @@ sql = ["datafusion/sql"]
 avro = ["datafusion/avro"]
 grpc = [
     "arrow-flight",
-    "arrow-select",
     "arrow-ipc",
     "tonic",
     "tower"

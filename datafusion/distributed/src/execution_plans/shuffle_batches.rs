@@ -10,8 +10,11 @@
 //! per-destination page is `clamp(driver.max-page-partitioning-buffer-size / partitions, 1,
 //! 1 MiB)`.
 
-use datafusion::arrow::array::{Array, AsArray, RecordBatch};
-use datafusion::arrow::compute::concat_batches;
+use arrow_select::dictionary::garbage_collect_any_dictionary;
+use datafusion::arrow::array::{
+    Array, ArrayRef, AsArray, RecordBatch, RecordBatchOptions, UInt64Array,
+};
+use datafusion::arrow::compute::{concat_batches, take};
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::common::Result;
 use datafusion::execution::memory_pool::MemoryReservation;
@@ -31,6 +34,11 @@ const MAX_MESSAGE_BYTES: usize = 1 << 20;
 /// The bytes each input partition of a producer may hold in its outputs' batches, shared by the
 /// outputs. Peer: Trino's `driver.max-page-partitioning-buffer-size` (32 MB per driver).
 const PARTITIONING_BYTES_PER_INPUT: usize = 32 << 20;
+
+/// A column whose buffers hold more than this many times its own rows' bytes is copied into buffers
+/// of its own before it leaves a producer: a slice of a repartitioned batch, or of a wide batch cut
+/// here, keeps its parent's buffers alive, and Flight would encode a view array's whole buffers.
+const MAX_PINNED_RATIO: usize = 2;
 
 /// The bytes of each of `head`'s output batches: the producer's partitioning budget, one per input
 /// partition, divided among its outputs and capped at [MAX_MESSAGE_BYTES]. A task's outputs then
@@ -76,6 +84,8 @@ pub(crate) struct ShuffleBatches {
     ready: VecDeque<RecordBatch>,
     reservation: MemoryReservation,
     ended: bool,
+    /// A producer's outputs leave as batches of their own (`compacted`).
+    compact: bool,
 }
 
 impl ShuffleBatches {
@@ -95,7 +105,15 @@ impl ShuffleBatches {
             ready: VecDeque::new(),
             reservation,
             ended: false,
+            compact: false,
         }
+    }
+
+    /// A producer's outputs: each batch leaves holding only its own rows' bytes, so the consumer on
+    /// the same node holds and reserves what it receives, and Flight encodes only those bytes.
+    pub(crate) fn compacting(mut self) -> Self {
+        self.compact = true;
+        self
     }
 
     fn push(&mut self, batch: RecordBatch) -> Result<()> {
@@ -153,6 +171,37 @@ fn batch_bytes(batch: &RecordBatch) -> usize {
         .sum()
 }
 
+/// `batch` with each column that pins more than [MAX_PINNED_RATIO] times its own bytes copied into
+/// buffers of its own: dictionaries keep only the values their keys use, view arrays only the bytes
+/// their views point at, and other arrays only their rows. A compact column passes as it is.
+pub(crate) fn compacted(batch: RecordBatch) -> Result<RecordBatch> {
+    let (schema, columns, rows) = batch.into_parts();
+    let columns = columns
+        .into_iter()
+        .map(compact_column)
+        .collect::<Result<Vec<_>>>()?;
+    let options = RecordBatchOptions::new().with_row_count(Some(rows));
+    Ok(RecordBatch::try_new_with_options(schema, columns, &options)?)
+}
+
+fn compact_column(array: ArrayRef) -> Result<ArrayRef> {
+    let own = array_bytes(array.as_ref()).max(1);
+    if array.get_array_memory_size() <= own.saturating_mul(MAX_PINNED_RATIO) {
+        return Ok(array);
+    }
+    if let Some(dictionary) = array.as_any_dictionary_opt() {
+        return Ok(garbage_collect_any_dictionary(dictionary)?);
+    }
+    if let Some(strings) = array.as_string_view_opt() {
+        return Ok(Arc::new(strings.gc()));
+    }
+    if let Some(bytes) = array.as_binary_view_opt() {
+        return Ok(Arc::new(bytes.gc()));
+    }
+    let rows = UInt64Array::from_iter_values(0..array.len() as u64);
+    Ok(take(array.as_ref(), &rows, None)?)
+}
+
 /// A view array's views and the bytes they point at past the inline ones (a slice keeps every
 /// data buffer of its parent); any other array's sliced buffers (`get_slice_memory_size`).
 fn array_bytes(array: &dyn Array) -> usize {
@@ -178,6 +227,9 @@ impl Stream for ShuffleBatches {
             if let Some(batch) = this.ready.pop_front() {
                 if this.ready.is_empty() {
                     this.reservation.resize(this.held_bytes);
+                }
+                if this.compact {
+                    return Poll::Ready(Some(compacted(batch)));
                 }
                 return Poll::Ready(Some(Ok(batch)));
             }
@@ -278,5 +330,29 @@ mod tests {
         }
         assert_eq!((messages, rows), (20, 100));
         assert_eq!(pool.reserved(), 0);
+    }
+
+    /// A producer's outputs leave holding their own rows, not the parent a repartition sliced them
+    /// from: a same-node consumer would otherwise hold, and reserve, the whole parent per slice.
+    #[tokio::test]
+    async fn a_producers_slices_leave_holding_only_their_own_rows() {
+        let parent = wide(0, 100, 10 * 1024);
+        let parent_bytes = parent.get_array_memory_size();
+        let slices: Vec<_> = (0..10).map(|i| Ok(parent.slice(i * 10, 10))).collect();
+        let input = Box::pin(RecordBatchStreamAdapter::new(
+            parent.schema(),
+            futures::stream::iter(slices),
+        ));
+        let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+        let reservation = MemoryConsumer::new("test").register(&pool);
+        let mut batches = ShuffleBatches::new(input, 64 * 1024, 8192, reservation).compacting();
+        let mut rows = 0;
+        while let Some(batch) = batches.next().await {
+            let batch = batch.unwrap();
+            rows += batch.num_rows();
+            let held = batch.get_array_memory_size();
+            assert!(held < parent_bytes / 4, "{held}");
+        }
+        assert_eq!(rows, 100);
     }
 }
