@@ -1077,20 +1077,21 @@ mod tests {
         let mut client = pb::worker_service_client::WorkerServiceClient::new(worker.channel())
             .max_decoding_message_size(usize::MAX);
 
-        let mut unread = Vec::new();
-        for partition in 0..4 {
-            let request = execute_task_request(key, partition);
-            let response = client.execute_task(request).await;
-            let mut stream = response
-                .map_err(map_status_to_datafusion_error)?
-                .into_inner();
-            stream
-                .message()
-                .await
-                .map_err(map_status_to_datafusion_error)?;
-            unread.push(stream);
-        }
+        // The opening reads too: on a connection whose window is gone, any read can wait forever.
         let read = async {
+            let mut unread = Vec::new();
+            for partition in 0..4 {
+                let request = execute_task_request(key, partition);
+                let response = client.execute_task(request).await;
+                let mut stream = response
+                    .map_err(map_status_to_datafusion_error)?
+                    .into_inner();
+                stream
+                    .message()
+                    .await
+                    .map_err(map_status_to_datafusion_error)?;
+                unread.push(stream);
+            }
             let response = client.execute_task(execute_task_request(key, 4)).await;
             let stream = response
                 .map_err(map_status_to_datafusion_error)?
@@ -1100,13 +1101,13 @@ mod tests {
                 .map_err(map_flight_to_datafusion_error)
                 .try_collect::<Vec<_>>()
                 .await?;
+            drop(unread);
             Ok::<_, DataFusionError>(batches.iter().map(RecordBatch::num_rows).sum::<usize>())
         };
         let rows = tokio::time::timeout(Duration::from_secs(3600), read)
             .await
-            .expect("the stream being read waited for the connection's window")?;
+            .expect("a stream waited for the connection's window")?;
         assert_eq!(rows, 64 * WINDOW_ROWS);
-        drop(unread);
         Ok(())
     }
 
