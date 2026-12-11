@@ -8,7 +8,8 @@ use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 use tonic::body::Body;
 use tonic::codegen::BoxFuture;
-use tonic::transport::Channel;
+use http::uri::InvalidUri;
+use tonic::transport::{Channel, Endpoint};
 use tower::ServiceExt;
 use url::Url;
 
@@ -66,7 +67,7 @@ impl DefaultChannelResolver {
         let channel = self.cache.get_with_by_ref(url, move || {
             let url = url.to_string();
             async move {
-                let endpoint = Channel::from_shared(url.clone()).map_err(|err| {
+                let endpoint = worker_endpoint(url.clone()).map_err(|err| {
                     config_datafusion_err!(
                         "Invalid URL '{url}' returned by WorkerResolver implementation: {err}"
                     )
@@ -98,6 +99,11 @@ impl DefaultChannelResolver {
             DataFusionError::Shared(err)
         })
     }
+}
+
+/// The endpoint a [DefaultChannelResolver] connects to a worker through.
+pub(crate) fn worker_endpoint(url: String) -> Result<Endpoint, InvalidUri> {
+    Channel::from_shared(url)
 }
 
 #[async_trait]
