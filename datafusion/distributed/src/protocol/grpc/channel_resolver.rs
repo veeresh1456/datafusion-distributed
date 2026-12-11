@@ -102,8 +102,16 @@ impl DefaultChannelResolver {
 }
 
 /// The endpoint a [DefaultChannelResolver] connects to a worker through.
+///
+/// HTTP/2 charges a stream's received but unread bytes to the connection's window as well as the
+/// stream's own. A consumer that stops reading some streams (a merge waiting on another input)
+/// would hold hyper's 5 MiB connection window with three of them and starve the stream it waits
+/// on. With the connection's window at the maximum, each stopped stream holds at most its own
+/// 2 MiB window. Peers: grpc-go (`http2_client.go` handleData), Ballista's pipelined readers;
+/// upstream datafusion-distributed #992.
 pub(crate) fn worker_endpoint(url: String) -> Result<Endpoint, InvalidUri> {
-    Channel::from_shared(url)
+    let endpoint = Channel::from_shared(url)?;
+    Ok(endpoint.initial_connection_window_size(i32::MAX as u32))
 }
 
 #[async_trait]
