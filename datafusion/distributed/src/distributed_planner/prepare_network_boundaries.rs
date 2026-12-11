@@ -1,9 +1,12 @@
 use crate::common::TreeNodeExt;
 use crate::stage::LocalStage;
-use crate::{NetworkBoundaryExt, Stage};
+use crate::{NetworkBoundary, NetworkBoundaryExt, NetworkCoalesceExec, Stage};
 use datafusion::common::Result;
 use datafusion::common::tree_node::Transformed;
-use datafusion::physical_plan::ExecutionPlan;
+use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
+use datafusion::physical_plan::{
+    ChildrenPropertiesMode, ExecutionPlan, ExecutionPlanProperties, ReplaceChildrenOptions,
+};
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -11,6 +14,7 @@ use uuid::Uuid;
 /// - Elides ones whose producer and consumer sides both run on a single task
 /// - Scales the producer-stage head of the survivors to feed all consumer tasks
 /// - Stamps each surviving stage with a unique `(query_id, num)` identifier.
+/// - Makes each producer task under a [SortPreservingMergeExec] merge its own partitions.
 pub(crate) fn prepare_network_boundaries(
     plan: Arc<dyn ExecutionPlan>,
 ) -> Result<Arc<dyn ExecutionPlan>> {
@@ -19,7 +23,7 @@ pub(crate) fn prepare_network_boundaries(
 
     let transformed = plan.transform_up_with_task_count(1, |plan, task_count| {
         let Some(nb) = plan.as_network_boundary() else {
-            return Ok(Transformed::no(plan));
+            return merge_in_each_task(plan, task_count);
         };
         // If the input stage is already remote, it was already sent over the network, so nothing else
         // we can do here.
@@ -52,6 +56,47 @@ pub(crate) fn prepare_network_boundaries(
     })?;
 
     Ok(transformed.data)
+}
+
+/// A [SortPreservingMergeExec] over a surviving [NetworkCoalesceExec] whose producer tasks have
+/// more than one partition each, with each task merging its own partitions first.
+///
+/// A consumer reads all the partitions of one producer task over one connection, under one buffer
+/// budget, and the merge waits for every input's first batch. A partition that sends more than the
+/// budget before a sibling's first batch arrives stops the connection with that batch still behind
+/// it, and the query waits forever (datafusion-distributed #984). With one sorted stream per task,
+/// each connection carries a single input of the merge. Peer: Trino's distributed sort, a
+/// `LocalMergeSourceOperator` in each task and a `MergeOperator` over one stream per task.
+fn merge_in_each_task(
+    plan: Arc<dyn ExecutionPlan>,
+    consumer_tasks: usize,
+) -> Result<Transformed<Arc<dyn ExecutionPlan>>> {
+    let Some(merge) = plan.downcast_ref::<SortPreservingMergeExec>() else {
+        return Ok(Transformed::no(plan));
+    };
+    let Some(coalesce) = merge.input().downcast_ref::<NetworkCoalesceExec>() else {
+        return Ok(Transformed::no(plan));
+    };
+    let Stage::Local(stage) = coalesce.input_stage() else {
+        return Ok(Transformed::no(plan));
+    };
+    if stage.plan.output_partitioning().partition_count() <= 1 {
+        return Ok(Transformed::no(plan));
+    }
+    let task_merge: Arc<dyn ExecutionPlan> = Arc::new(
+        SortPreservingMergeExec::new(merge.expr().clone(), Arc::clone(&stage.plan))
+            .with_fetch(merge.fetch()),
+    );
+    let input = NetworkCoalesceExec::try_from_stage(
+        Stage::Local(LocalStage {
+            plan: Arc::clone(&task_merge),
+            ..stage.clone()
+        }),
+        Arc::clone(task_merge.properties()),
+        consumer_tasks,
+    )?;
+    let options = ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute);
+    Ok(Transformed::yes(plan.replace_children(vec![Arc::new(input)], options)?))
 }
 
 #[cfg(test)]
