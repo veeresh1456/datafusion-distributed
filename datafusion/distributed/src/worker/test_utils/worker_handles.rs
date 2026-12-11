@@ -1,5 +1,6 @@
 use crate::config_extension_ext::set_distributed_option_extension;
 use crate::grpc::BoxCloneSyncChannel;
+use crate::protocol::grpc::worker_endpoint;
 use crate::worker::task_data::TaskDataMetrics;
 use crate::{DistributedConfig, DistributedExt, TaskData, TaskKey, Worker};
 use arrow_ipc::CompressionType;
@@ -12,7 +13,7 @@ use datafusion::physical_plan::ExecutionPlan;
 use hyper_util::rt::TokioIo;
 use std::sync::Arc;
 use tokio::net::TcpListener;
-use tonic::transport::{Endpoint, Server};
+use tonic::transport::Server;
 use url::Url;
 use uuid::Uuid;
 
@@ -51,7 +52,8 @@ impl MemoryWorkerHandle {
         let (client, server) = tokio::io::duplex(1024 * 1024);
 
         let mut client = Some(client);
-        let channel = Endpoint::try_from(format!("http://localhost:{task_index}"))
+        // The workers' own endpoint settings, so tests see what a cluster's connections do.
+        let channel = worker_endpoint(format!("http://localhost:{task_index}"))
             .expect("Invalid dummy URL for building an endpoint. This should never happen")
             .connect_with_connector_lazy(tower::service_fn(move |_| {
                 let client = client

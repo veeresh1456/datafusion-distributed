@@ -878,6 +878,7 @@ fn set_task_key_headers(metadata: &mut MetadataMap, task_key: &TaskKey) {
 mod tests {
     use super::super::worker_service::decode_producer_head;
     use super::*;
+    use crate::worker::test_utils::worker_handles::{MemoryWorkerHandle, test_task_key_with_query};
     use datafusion::arrow::array::Int64Array;
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
     use datafusion::catalog::memory::{DataSourceExec, MemorySourceConfig};
@@ -1046,5 +1047,79 @@ mod tests {
         set_task_key_headers(&mut metadata, &key);
         let sent: Vec<_> = metadata.get_all(TASK_KEY_QUERY_ID_HEADER).iter().collect();
         assert_eq!(sent, [key.query_id.to_string().as_str()]);
+    }
+
+    /// Rows of each batch the worker below serves: 512 KiB of Int64.
+    const WINDOW_ROWS: usize = 1 << 16;
+
+    /// The bytes a consumer has stopped reading hold its stream's window, and must not hold the
+    /// whole connection's: four partitions of 4 MiB read once and then left unread, as inputs a
+    /// merge isn't reading, still leave a fifth of 32 MiB read to its end over the same
+    /// connection. The clock is paused, so the bound below moves only once nothing can run: a
+    /// read that never gets its bytes fails the test.
+    #[tokio::test(start_paused = true)]
+    async fn unread_streams_leave_the_connection_to_a_stream_being_read() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)]));
+        // Values LZ4 can't shrink, so each partition's bytes cross the wire.
+        let batch = |b: usize| -> Result<RecordBatch> {
+            let values = (b * WINDOW_ROWS..(b + 1) * WINDOW_ROWS)
+                .map(|i| (i as i64).wrapping_mul(0x9E37_79B9_7F4A_7C15_u64 as i64));
+            let column = Arc::new(Int64Array::from_iter_values(values));
+            Ok(RecordBatch::try_new(Arc::clone(&schema), vec![column])?)
+        };
+        let partitions = (0..5)
+            .map(|p| (0..if p < 4 { 8 } else { 64 }).map(&batch).collect())
+            .collect::<Result<Vec<Vec<RecordBatch>>>>()?;
+        let worker = MemoryWorkerHandle::spawn(0, partitions, None).await;
+        let query_id = uuid::Uuid::new_v4();
+        worker.register_plan(query_id).await;
+        let key = test_task_key_with_query(query_id, 0);
+        let mut client = pb::worker_service_client::WorkerServiceClient::new(worker.channel())
+            .max_decoding_message_size(usize::MAX);
+
+        // The opening reads too: on a connection whose window is gone, any read can wait forever.
+        let read = async {
+            let mut unread = Vec::new();
+            for partition in 0..4 {
+                let request = execute_task_request(key, partition);
+                let response = client.execute_task(request).await;
+                let mut stream = response
+                    .map_err(map_status_to_datafusion_error)?
+                    .into_inner();
+                stream
+                    .message()
+                    .await
+                    .map_err(map_status_to_datafusion_error)?;
+                unread.push(stream);
+            }
+            let response = client.execute_task(execute_task_request(key, 4)).await;
+            let stream = response
+                .map_err(map_status_to_datafusion_error)?
+                .into_inner();
+            let stream = stream.map_err(|err| FlightError::Tonic(Box::new(err)));
+            let batches = FlightRecordBatchStream::new_from_flight_data(stream)
+                .map_err(map_flight_to_datafusion_error)
+                .try_collect::<Vec<_>>()
+                .await?;
+            drop(unread);
+            Ok::<_, DataFusionError>(batches.iter().map(RecordBatch::num_rows).sum::<usize>())
+        };
+        let rows = tokio::time::timeout(Duration::from_secs(3600), read)
+            .await
+            .expect("a stream waited for the connection's window")?;
+        assert_eq!(rows, 64 * WINDOW_ROWS);
+        Ok(())
+    }
+
+    fn execute_task_request(key: TaskKey, partition: u64) -> Request<pb::ExecuteTaskRequest> {
+        let head = pb::execute_task_request::ProducerHead::None(pb::NoneHead {});
+        let mut request = Request::new(pb::ExecuteTaskRequest {
+            task_key: Some(encode_task_key(key)),
+            target_partition_start: partition,
+            target_partition_end: partition + 1,
+            producer_head: Some(head),
+        });
+        set_task_key_headers(request.metadata_mut(), &key);
+        request
     }
 }
