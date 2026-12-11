@@ -138,6 +138,8 @@ insta = { version = "1.46.0", features = ["filters"] }
 parquet = "60"
 arrow = { version = "60", features = ["test_utils"] }
 tokio-stream = { version = "0.1.17", features = ["sync"] }
+# A paused clock: tests make a stream wait until the runtime has nothing else to run.
+tokio = { version = "1.48", features = ["full", "test-util"] }
 hyper-util = "0.1.16"
 pretty_assertions = "1.4"
 test-case = "3.3.1"
