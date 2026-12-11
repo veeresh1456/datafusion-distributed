@@ -109,9 +109,22 @@ impl DefaultChannelResolver {
 /// on. With the connection's window at the maximum, each stopped stream holds at most its own
 /// 2 MiB window. Peers: grpc-go (`http2_client.go` handleData), Ballista's pipelined readers;
 /// upstream datafusion-distributed #992.
+///
+/// A worker that dies or is cut off with streams open would otherwise hold its calls forever: an
+/// HTTP/2 ping every 10 s (gRPC's minimum keepalive interval) unanswered for 20 s (gRPC's and
+/// hyper's keepalive timeout) closes the connection and fails its calls with UNAVAILABLE. It pings
+/// only while streams are open (gRPC's default), and a stopped stream still answers, as PING isn't
+/// flow-controlled. The cost: a worker too starved of CPU to answer for 20 s loses its connection,
+/// and every query on it fails. A dial to a dead worker fails in 5 s (Trino's connect timeout).
+/// No TCP keepalive: the ping covers it.
 pub(crate) fn worker_endpoint(url: String) -> Result<Endpoint, InvalidUri> {
-    let endpoint = Channel::from_shared(url)?;
-    Ok(endpoint.initial_connection_window_size(i32::MAX as u32))
+    let endpoint = Channel::from_shared(url)?
+        .initial_connection_window_size(i32::MAX as u32)
+        .http2_keep_alive_interval(Duration::from_secs(10))
+        .keep_alive_timeout(Duration::from_secs(20))
+        .keep_alive_while_idle(false)
+        .connect_timeout(Duration::from_secs(5));
+    Ok(endpoint)
 }
 
 #[async_trait]
