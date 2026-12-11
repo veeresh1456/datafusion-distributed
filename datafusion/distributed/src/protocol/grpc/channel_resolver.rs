@@ -128,9 +128,11 @@ impl ChannelResolver for DefaultChannelResolver {
 mod tests {
     use super::*;
     use crate::Worker;
+    use crate::protocol::grpc::generated::worker::GetWorkerInfoRequest;
     use datafusion::common::assert_contains;
     use datafusion::common::runtime::SpawnedTask;
     use std::error::Error;
+    use hyper_util::rt::TokioIo;
     use std::time::Instant;
     use tokio::net::TcpListener;
     use tonic::transport::Server;
@@ -191,5 +193,33 @@ mod tests {
         });
 
         Ok((Url::parse(&format!("http://127.0.0.1:{port}"))?, task))
+    }
+
+    /// A worker that took the connection and then went silent (hung, or cut off by the network)
+    /// fails the calls waiting on it rather than holding them forever. The clock is paused, so it
+    /// moves only once nothing can run, and the bound below fires only if nothing fails the call.
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_worker_fails_the_calls_waiting_on_it() -> Result<(), Box<dyn Error>> {
+        // Its other end is kept and never read or written: the worker accepted and said nothing.
+        let (client, _silent) = tokio::io::duplex(64 * 1024);
+        let mut client = Some(client);
+        let connector = tower::service_fn(move |_| {
+            let client = client.take().map(TokioIo::new);
+            async move {
+                let refused = || std::io::Error::other("one connection only");
+                client.ok_or_else(refused)
+            }
+        });
+        let channel = worker_endpoint("http://silent:1".to_owned())?
+            .connect_with_connector_lazy(connector);
+        let mut worker = crate::grpc::WorkerServiceClient::new(channel);
+
+        let call = worker.get_worker_info(GetWorkerInfoRequest {});
+        let status = tokio::time::timeout(Duration::from_secs(3600), call)
+            .await
+            .expect("a call waited on a silent worker forever")
+            .expect_err("a silent worker answered");
+        assert_eq!(status.code(), tonic::Code::Unavailable);
+        Ok(())
     }
 }
