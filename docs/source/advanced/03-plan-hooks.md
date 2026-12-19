@@ -99,3 +99,45 @@ async fn build_worker_session(ctx: WorkerQueryContext) -> Result<SessionState> {
 Handlers are synchronous and must not wait on I/O. If a handler returns an error, the error is
 dropped and the task is not affected. A task whose plan could not be set up on the worker produces
 no event.
+
+# Task progress and task report handlers
+
+`DistributedExt::with_distributed_task_progress_handler` registers handlers on the worker session
+that sample a task's counts: every 100 ms while the task's channel is open, and once more when the
+coordinator closes it. The samples travel on the task's worker-to-coordinator channel whether or
+not metrics collection is enabled. A periodic sample equal to the last one sent is not sent; the
+last sample always is, marked `finished`. Return totals, not deltas.
+
+`DistributedExt::with_distributed_task_report_handler` registers handlers on the coordinating
+session that receive, for each task, a `TaskReport`:
+
+- `Opened`: the coordinator opened the task's channel. One `Closed` always follows.
+- `Progress { metrics, finished }`: a sample from the worker's progress handlers.
+- `Closed`: the task's channel closed. A task whose worker failed or was cut off closes without a
+  `finished` sample.
+
+```rust
+# use datafusion::common::Result;
+# use datafusion::execution::SessionState;
+# use datafusion::physical_plan::metrics::MetricsSet;
+# use datafusion_distributed::{DistributedExt, TaskProgressEvent, TaskProgressEventResponse, TaskReport, TaskReportEvent, WorkerQueryContext};
+
+async fn build_worker_session(ctx: WorkerQueryContext) -> Result<SessionState> {
+    Ok(ctx
+        .builder
+        .with_distributed_task_progress_handler(|_event: TaskProgressEvent<'_>| {
+            Ok(TaskProgressEventResponse::new(MetricsSet::new()))
+        })
+        .build())
+}
+
+fn on_report(event: TaskReportEvent<'_>) -> Result<()> {
+    if let TaskReport::Progress { finished: true, .. } = event.report {
+        println!("task {:?} sent its last sample", event.task_key);
+    }
+    Ok(())
+}
+```
+
+Both kinds of handler are synchronous and must not wait on I/O. An error returned by a handler is
+dropped and affects neither the task nor the query.

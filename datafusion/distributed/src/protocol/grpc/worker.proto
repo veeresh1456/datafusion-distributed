@@ -74,6 +74,10 @@ message WorkerToCoordinatorMsg {
 
     // An observed dynamic filter state produced by this task.
     ProducedDynamicFilter produced_dynamic_filter = 5;
+
+    // A task's counts, sampled by the worker's progress handlers every 100 ms while they change,
+    // and once more when the coordinator closes the task's channel.
+    TaskProgress task_progress = 6;
   }
 }
 
@@ -102,6 +106,13 @@ message TaskMetrics {
   // associated to a specific node, they are global to the task, like the time at which the plan
   // was fed by the coordinator to the worker.
   metrics.MetricsSet task_metrics = 2;
+}
+
+message TaskProgress {
+  // The task's counts so far, as the worker's progress handlers returned them.
+  metrics.MetricsSet metrics = 1;
+  // Whether this is the task's last sample.
+  bool finished = 2;
 }
 
 // Load information reported for a specific partition with information about this

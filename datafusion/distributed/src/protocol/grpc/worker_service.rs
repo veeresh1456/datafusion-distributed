@@ -318,6 +318,15 @@ fn encode_worker_to_coordinator_msg(
                     encode_produced_dynamic_filter(*filter, task_ctx)?,
                 )
             }
+            WorkerToCoordinatorMsg::TaskProgress(progress) => {
+                pb::worker_to_coordinator_msg::Inner::TaskProgress(pb::TaskProgress {
+                    metrics: Some(
+                        df_metrics_set_to_proto(&progress.metrics)
+                            .map_err(datafusion_error_to_tonic_status)?,
+                    ),
+                    finished: progress.finished,
+                })
+            }
         }),
     })
 }

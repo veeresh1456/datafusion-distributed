@@ -11,7 +11,8 @@ use crate::dynamic_filtering::{
     maybe_roundtrip_plan_to_sever_in_memory_dynamic_filter_relationships,
 };
 use crate::events::{
-    RouteTaskEvent, RouteTaskEventResponse, RouteTaskHandlers, new_coordinator_to_worker_dialer,
+    RouteTaskEvent, RouteTaskEventResponse, RouteTaskHandlers, TaskReport, TaskReportHandlers,
+    new_coordinator_to_worker_dialer,
 };
 use crate::execution_plans::{ChildrenIsolatorUnionExec, DistributedLeafExec};
 use crate::passthrough_headers::get_passthrough_headers;
@@ -290,13 +291,15 @@ impl<'a> StageCoordinator<'a> {
             stage_id: self.stage_id,
             task_number: task_i,
         };
+        let task_ctx = Arc::clone(self.task_ctx);
+        TaskReportHandlers::handle(task_ctx.session_config(), task_key, TaskReport::Opened);
         let mut reports = TaskReports {
             task_key,
             metrics_store: self.metrics_store.clone(),
             completed_dynamic_filter_store: self.completed_dynamic_filter_store.clone(),
+            task_ctx: Arc::clone(&task_ctx),
         };
         let dynamic_filter_registry = Arc::clone(self.dynamic_filter_registry);
-        let task_ctx = Arc::clone(self.task_ctx);
         let (load_info_tx, load_info_rx) = unbounded_channel();
         let mut load_info_tx_opt = Some(load_info_tx);
 
@@ -325,6 +328,13 @@ impl<'a> StageCoordinator<'a> {
                     }
                     WorkerToCoordinatorMsg::LoadInfoEos => {
                         let _ = load_info_tx_opt.take();
+                    }
+                    WorkerToCoordinatorMsg::TaskProgress(progress) => {
+                        let report = TaskReport::Progress {
+                            metrics: &progress.metrics,
+                            finished: progress.finished,
+                        };
+                        TaskReportHandlers::handle(task_ctx.session_config(), task_key, report);
                     }
                 };
             }
@@ -495,15 +505,22 @@ impl<'a> StageCoordinator<'a> {
     }
 }
 
-/// Completes missing report waits when the worker response reader ends.
+/// Completes missing report waits when the worker response reader ends, and tells the
+/// [crate::TaskReportHandler]s that the task's channel closed.
 struct TaskReports {
     task_key: TaskKey,
     metrics_store: Option<Arc<Store<TaskMetrics>>>,
     completed_dynamic_filter_store: Option<Arc<Store<TaskCompletedDynamicFilters>>>,
+    task_ctx: Arc<TaskContext>,
 }
 
 impl Drop for TaskReports {
     fn drop(&mut self) {
+        TaskReportHandlers::handle(
+            self.task_ctx.session_config(),
+            self.task_key,
+            TaskReport::Closed,
+        );
         if let Some(store) = self.metrics_store.take() {
             store.insert(self.task_key, TaskMetrics::default());
         }

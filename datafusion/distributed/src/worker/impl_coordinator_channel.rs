@@ -10,6 +10,7 @@ use crate::execution_plans::SamplerExec;
 use crate::metrics::aggregate_by_name;
 use crate::protocol::LocalWorkerContext;
 use crate::work_unit_feed::{RemoteWorkUnitFeedRegistry, set_work_unit_received_time};
+use crate::worker::progress_sampler::ProgressSampler;
 use crate::worker::task_data::TaskDataMetrics;
 use crate::{
     CoordinatorToWorkerMsg, DistributedConfig, DistributedExt, DistributedTaskContext,
@@ -163,6 +164,13 @@ impl Worker {
         let task_finished_task_ctx = Arc::clone(&task_data.task_ctx);
         let d_cfg = DistributedConfig::from_session_config(task_data.task_ctx.session_config())?;
         let aggregate_metrics = d_cfg.aggregate_metrics_on_workers_before_collection;
+        let d_ctx = DistributedTaskContext {
+            task_index: key.task_number,
+            task_count: request.task_count,
+        };
+        let (progress_tx, progress_rx) = channel(1);
+        let mut progress =
+            ProgressSampler::new(key, d_ctx, Arc::clone(&task_data.task_ctx), progress_tx);
 
         // This tokio task takes ownership of the final-report senders that keep the
         // worker->coordinator stream alive. As soon as this task ends, the runtime metrics and
@@ -179,7 +187,19 @@ impl Worker {
         #[allow(clippy::disallowed_methods)]
         tokio::spawn(async move {
             let mut stream = stream.map_ok(set_work_unit_received_time);
-            while let Some(Ok(msg)) = stream.next().await {
+            loop {
+                let msg = tokio::select! {
+                    msg = stream.next() => msg,
+                    _ = progress.tick() => {
+                        if let Some(Ok(plan)) = task_data.final_plan.get() {
+                            progress.sample(plan);
+                        }
+                        continue;
+                    }
+                };
+                let Some(Ok(msg)) = msg else {
+                    break;
+                };
                 match msg {
                     CoordinatorToWorkerMsg::WorkUnitBatch(work_unit_batch) => {
                         let Some(work_unit_senders) = work_unit_senders.as_mut() else {
@@ -252,11 +272,12 @@ impl Worker {
                 .lock()
                 .unwrap()
                 .take();
+            // A task that never started executing reports its decoded plan's counts.
+            match task_data.final_plan.get() {
+                Some(Ok(plan)) => progress.finish(plan).await,
+                _ => progress.finish(&task_data.base_plan).await,
+            }
             if let Some(Ok(plan)) = task_data.final_plan.get() {
-                let d_ctx = DistributedTaskContext {
-                    task_index: key.task_number,
-                    task_count: request.task_count,
-                };
                 let task_data_metrics = &task_data.task_data_metrics;
                 task_data_metrics.mark_execution_finished();
                 let outcome = task_data
@@ -352,12 +373,15 @@ impl Worker {
             }));
 
         let dynamic_filters_error_stream = ReceiverStream::new(dynamic_filters_error_rx);
+        let progress_stream =
+            ReceiverStream::new(progress_rx).map(WorkerToCoordinatorMsg::TaskProgress);
 
         let stream = select_all([
             produced_dynamic_filters_stream.map(Ok).boxed(),
             load_info_stream.map(Ok).boxed(),
             metrics_stream.map(Ok).boxed(),
             dynamic_filters_stream.map(Ok).boxed(),
+            progress_stream.map(Ok).boxed(),
             dynamic_filters_error_stream.map(Err).boxed(),
         ])
         .boxed();

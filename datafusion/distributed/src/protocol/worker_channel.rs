@@ -149,6 +149,9 @@ pub enum WorkerToCoordinatorMsg {
     /// sizing the number of workers involved in a query.
     LoadInfo(LoadInfo),
     LoadInfoEos,
+    /// A task's counts, sampled by the worker's [crate::TaskProgressHandler]s every 100 ms while
+    /// they change, and once more when the coordinator closes the task's channel.
+    TaskProgress(TaskProgress),
 }
 
 /// A dynamic filter state update produced by a plan node in a task to be sent to the coordinator.
@@ -186,6 +189,15 @@ pub struct TaskMetrics {
     /// associated to a specific node, they are global to the task, like the time at which the plan
     /// was fed by the coordinator to the worker.
     pub task_metrics: MetricsSet,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct TaskProgress {
+    /// The task's counts so far, as its worker's handlers returned them. The TaskKey is implicit
+    /// from the coordinator channel that carried this message.
+    pub metrics: MetricsSet,
+    /// Whether this is the task's last sample.
+    pub finished: bool,
 }
 
 #[derive(Default)]

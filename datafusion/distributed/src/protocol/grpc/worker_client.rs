@@ -15,8 +15,8 @@ use crate::{
     ExecuteTaskRequest, FirstLatencyMetric, GetWorkerInfoRequest, GetWorkerInfoResponse,
     LatencyMetricExt, LoadInfo, MaxLatencyMetric, MaybeEncoded, MinLatencyMetric, P50LatencyMetric,
     P95LatencyMetric, ProducedDynamicFilter, ProducerHead, SetPlanRequest,
-    TaskCompletedDynamicFilters, TaskDynamicFilter, TaskKey, TaskMetrics, WorkUnitBatch,
-    WorkUnitFeedDeclaration, WorkUnitMsg, WorkerChannel, WorkerToCoordinatorMsg,
+    TaskCompletedDynamicFilters, TaskDynamicFilter, TaskKey, TaskMetrics, TaskProgress,
+    WorkUnitBatch, WorkUnitFeedDeclaration, WorkUnitMsg, WorkerChannel, WorkerToCoordinatorMsg,
 };
 use arrow_flight::FlightData;
 use arrow_flight::decode::FlightRecordBatchStream;
@@ -623,6 +623,16 @@ fn decode_worker_to_coordinator_msg(
                 WorkerToCoordinatorMsg::ProducedDynamicFilter(Box::new(
                     decode_produced_dynamic_filter(filter)?,
                 ))
+            }
+            pb::worker_to_coordinator_msg::Inner::TaskProgress(progress) => {
+                WorkerToCoordinatorMsg::TaskProgress(TaskProgress {
+                    metrics: metrics_set_proto_to_df(
+                        progress
+                            .metrics
+                            .ok_or_else(|| missing("TaskProgress.metrics"))?,
+                    )?,
+                    finished: progress.finished,
+                })
             }
         },
     )

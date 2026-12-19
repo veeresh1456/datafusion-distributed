@@ -4,6 +4,7 @@ mod desired_task_count;
 mod route_tasks;
 mod scale_up_leaf_node;
 mod task_finished;
+mod task_progress;
 mod worker_plan_rewrite;
 
 pub(crate) use defaults::{
@@ -27,6 +28,11 @@ pub use scale_up_leaf_node::{
 pub(crate) use task_finished::TaskFinishedHandlers;
 pub use task_finished::{
     TaskFinishedEvent, TaskFinishedEventResponse, TaskFinishedHandler, TaskOutcome,
+};
+pub(crate) use task_progress::{TASK_PROGRESS_INTERVAL, TaskProgressHandlers, TaskReportHandlers};
+pub use task_progress::{
+    TaskProgressEvent, TaskProgressEventResponse, TaskProgressHandler, TaskReport,
+    TaskReportEvent, TaskReportHandler,
 };
 pub(crate) use worker_plan_rewrite::WorkerPlanRewriteHandlers;
 pub use worker_plan_rewrite::{

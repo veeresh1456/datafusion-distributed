@@ -1,5 +1,6 @@
 mod impl_coordinator_channel;
 mod impl_execute_task;
+mod progress_sampler;
 mod session_builder;
 mod single_write_multi_read;
 mod task_data;

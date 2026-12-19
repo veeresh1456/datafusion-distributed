@@ -43,7 +43,7 @@ pub struct ApplyDynamicFilter {
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct WorkerToCoordinatorMsg {
-    #[prost(oneof = "worker_to_coordinator_msg::Inner", tags = "1, 2, 3, 4, 5")]
+    #[prost(oneof = "worker_to_coordinator_msg::Inner", tags = "1, 2, 3, 4, 5, 6")]
     pub inner: ::core::option::Option<worker_to_coordinator_msg::Inner>,
 }
 /// Nested message and enum types in `WorkerToCoordinatorMsg`.
@@ -79,6 +79,10 @@ pub mod worker_to_coordinator_msg {
         /// An observed dynamic filter state produced by this task.
         #[prost(message, tag = "5")]
         ProducedDynamicFilter(super::ProducedDynamicFilter),
+        /// A task's counts, sampled by the worker's progress handlers every 100 ms while they change,
+        /// and once more when the coordinator closes the task's channel.
+        #[prost(message, tag = "6")]
+        TaskProgress(super::TaskProgress),
     }
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -115,6 +119,15 @@ pub struct TaskMetrics {
     /// was fed by the coordinator to the worker.
     #[prost(message, optional, tag = "2")]
     pub task_metrics: ::core::option::Option<crate::metrics::generated::metrics::MetricsSet>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct TaskProgress {
+    /// The task's counts so far, as the worker's progress handlers returned them.
+    #[prost(message, optional, tag = "1")]
+    pub metrics: ::core::option::Option<crate::metrics::generated::metrics::MetricsSet>,
+    /// Whether this is the task's last sample.
+    #[prost(bool, tag = "2")]
+    pub finished: bool,
 }
 /// Load information reported for a specific partition with information about this
 /// amount of data flowing through the plan.
