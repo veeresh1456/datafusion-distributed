@@ -134,7 +134,7 @@ impl DistributedExec {
     /// metrics were populated during execution.
     ///
     /// [`Stage::Remote`]: crate::stage::Stage::Remote
-    pub(crate) fn head_stage(&self) -> Result<Arc<dyn ExecutionPlan>> {
+    pub fn head_stage(&self) -> Result<Arc<dyn ExecutionPlan>> {
         Ok(self.prepared_plan()?.head_stage)
     }
 

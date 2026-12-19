@@ -102,13 +102,14 @@ no event.
 
 # Task progress and task report handlers
 
-`DistributedExt::with_distributed_task_progress_handler` registers handlers on the worker session
+`TaskProgressExt::with_distributed_task_progress_handler` registers handlers on the worker session
 that sample a task's counts: every 100 ms while the task's channel is open, and once more when the
 coordinator closes it. The samples travel on the task's worker-to-coordinator channel whether or
-not metrics collection is enabled. A periodic sample equal to the last one sent is not sent; the
-last sample always is, marked `finished`. Return totals, not deltas.
+not metrics collection is enabled. A handler returns no metrics when nothing changed, and a
+periodic sample with none is not sent; the last sample always is, marked `finished`. Return
+totals, not deltas.
 
-`DistributedExt::with_distributed_task_report_handler` registers handlers on the coordinating
+`TaskProgressExt::with_distributed_task_report_handler` registers handlers on the coordinating
 session that receive, for each task, a `TaskReport`:
 
 - `Opened`: the coordinator opened the task's channel. One `Closed` always follows.
@@ -120,7 +121,7 @@ session that receive, for each task, a `TaskReport`:
 # use datafusion::common::Result;
 # use datafusion::execution::SessionState;
 # use datafusion::physical_plan::metrics::MetricsSet;
-# use datafusion_distributed::{DistributedExt, TaskProgressEvent, TaskProgressEventResponse, TaskReport, TaskReportEvent, WorkerQueryContext};
+# use datafusion_distributed::{TaskProgressExt, TaskProgressEvent, TaskProgressEventResponse, TaskReport, TaskReportEvent, WorkerQueryContext};
 
 async fn build_worker_session(ctx: WorkerQueryContext) -> Result<SessionState> {
     Ok(ctx

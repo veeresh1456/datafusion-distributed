@@ -846,31 +846,6 @@ pub trait DistributedExt: Sized {
     /// mutation.
     fn set_distributed_task_finished_handler<T: TaskFinishedHandler>(&mut self, handler: T);
 
-    /// Registers a handler that samples a task's counts on its worker every 100 ms while the
-    /// task's channel is open, and once more when the coordinator closes it.
-    ///
-    /// The samples travel on the task's worker-to-coordinator channel whether or not metrics
-    /// collection is enabled. A periodic sample equal to the last one sent is not sent; the last
-    /// sample always is. On the coordinator, a [`crate::TaskReportHandler`] receives them.
-    ///
-    /// Register this handler on the [`SessionStateBuilder`] used by each
-    /// [`crate::WorkerSessionBuilder`].
-    fn with_distributed_task_progress_handler<T: TaskProgressHandler>(self, handler: T) -> Self;
-
-    /// Same as [DistributedExt::with_distributed_task_progress_handler] but with an in-place
-    /// mutation.
-    fn set_distributed_task_progress_handler<T: TaskProgressHandler>(&mut self, handler: T);
-
-    /// Registers a handler that runs on the coordinator for each [`crate::TaskReport`] of each
-    /// task: its channel opening, each progress sample, and its channel closing.
-    ///
-    /// Register this handler on the coordinating session.
-    fn with_distributed_task_report_handler<T: TaskReportHandler>(self, handler: T) -> Self;
-
-    /// Same as [DistributedExt::with_distributed_task_report_handler] but with an in-place
-    /// mutation.
-    fn set_distributed_task_report_handler<T: TaskReportHandler>(&mut self, handler: T);
-
     /// Prevents distributed planning for any plan containing a node of type `T`. Such plans are
     /// left untouched and run on a single node.
     ///
@@ -1110,14 +1085,6 @@ impl DistributedExt for SessionConfig {
         TaskFinishedHandlers::push_custom(self, Arc::new(h));
     }
 
-    fn set_distributed_task_progress_handler<H: TaskProgressHandler>(&mut self, h: H) {
-        TaskProgressHandlers::push_custom(self, Arc::new(h));
-    }
-
-    fn set_distributed_task_report_handler<H: TaskReportHandler>(&mut self, h: H) {
-        TaskReportHandlers::push_custom(self, Arc::new(h));
-    }
-
     fn set_distributed_blacklisted_node<T: ExecutionPlan>(&mut self) {
         add_distributed_blacklisted_node::<T>(self);
     }
@@ -1249,14 +1216,6 @@ impl DistributedExt for SessionConfig {
             #[call(set_distributed_task_finished_handler)]
             #[expr($;self)]
             fn with_distributed_task_finished_handler<H: TaskFinishedHandler>(mut self, h: H) -> Self;
-
-            #[call(set_distributed_task_progress_handler)]
-            #[expr($;self)]
-            fn with_distributed_task_progress_handler<H: TaskProgressHandler>(mut self, h: H) -> Self;
-
-            #[call(set_distributed_task_report_handler)]
-            #[expr($;self)]
-            fn with_distributed_task_report_handler<H: TaskReportHandler>(mut self, h: H) -> Self;
 
             #[call(set_distributed_blacklisted_node)]
             #[expr($;self)]
@@ -1434,16 +1393,6 @@ impl DistributedExt for SessionStateBuilder {
             #[call(set_distributed_task_finished_handler)]
             #[expr($;self)]
             fn with_distributed_task_finished_handler<H: TaskFinishedHandler>(mut self, h: H) -> Self;
-
-            fn set_distributed_task_progress_handler<H: TaskProgressHandler>(&mut self, h: H);
-            #[call(set_distributed_task_progress_handler)]
-            #[expr($;self)]
-            fn with_distributed_task_progress_handler<H: TaskProgressHandler>(mut self, h: H) -> Self;
-
-            fn set_distributed_task_report_handler<H: TaskReportHandler>(&mut self, h: H);
-            #[call(set_distributed_task_report_handler)]
-            #[expr($;self)]
-            fn with_distributed_task_report_handler<H: TaskReportHandler>(mut self, h: H) -> Self;
 
             fn set_distributed_blacklisted_node<T: ExecutionPlan>(&mut self);
             #[call(set_distributed_blacklisted_node)]
@@ -1625,16 +1574,6 @@ impl DistributedExt for SessionState {
             #[expr($;self)]
             fn with_distributed_task_finished_handler<H: TaskFinishedHandler>(mut self, h: H) -> Self;
 
-            fn set_distributed_task_progress_handler<H: TaskProgressHandler>(&mut self, h: H);
-            #[call(set_distributed_task_progress_handler)]
-            #[expr($;self)]
-            fn with_distributed_task_progress_handler<H: TaskProgressHandler>(mut self, h: H) -> Self;
-
-            fn set_distributed_task_report_handler<H: TaskReportHandler>(&mut self, h: H);
-            #[call(set_distributed_task_report_handler)]
-            #[expr($;self)]
-            fn with_distributed_task_report_handler<H: TaskReportHandler>(mut self, h: H) -> Self;
-
             fn set_distributed_blacklisted_node<T: ExecutionPlan>(&mut self);
             #[call(set_distributed_blacklisted_node)]
             #[expr($;self)]
@@ -1808,16 +1747,6 @@ impl DistributedExt for SessionContext {
             #[expr($;self)]
             fn with_distributed_task_finished_handler<H: TaskFinishedHandler>(self, h: H) -> Self;
 
-            fn set_distributed_task_progress_handler<H: TaskProgressHandler>(&mut self, h: H);
-            #[call(set_distributed_task_progress_handler)]
-            #[expr($;self)]
-            fn with_distributed_task_progress_handler<H: TaskProgressHandler>(self, h: H) -> Self;
-
-            fn set_distributed_task_report_handler<H: TaskReportHandler>(&mut self, h: H);
-            #[call(set_distributed_task_report_handler)]
-            #[expr($;self)]
-            fn with_distributed_task_report_handler<H: TaskReportHandler>(self, h: H) -> Self;
-
             fn set_distributed_blacklisted_node<T: ExecutionPlan>(&mut self);
             #[call(set_distributed_blacklisted_node)]
             #[expr($;self)]
@@ -1831,5 +1760,65 @@ impl DistributedGetterExt for SessionContext {
         to self.state_ref().read().config() {
             fn get_distributed_worker_resolver(&self) -> Result<Arc<dyn WorkerResolver>, DataFusionError>;
         }
+    }
+}
+
+/// Registers the task progress handlers on the workers' sessions and the task report handlers on
+/// the coordinating session, through their [`SessionConfig`] or [`SessionStateBuilder`].
+pub trait TaskProgressExt: Sized {
+    /// Registers a handler that samples a task's counts on its worker every 100 ms while the
+    /// task's channel is open, and once more when the coordinator closes it.
+    ///
+    /// The samples travel on the task's worker-to-coordinator channel whether or not metrics
+    /// collection is enabled. A periodic sample with no metrics is not sent; the last sample
+    /// always is. On the coordinator, a [`crate::TaskReportHandler`] receives them.
+    ///
+    /// Register this handler on the [`SessionStateBuilder`] used by each
+    /// [`crate::WorkerSessionBuilder`].
+    fn with_distributed_task_progress_handler<T: TaskProgressHandler>(
+        mut self,
+        handler: T,
+    ) -> Self {
+        self.set_distributed_task_progress_handler(handler);
+        self
+    }
+
+    /// Same as [TaskProgressExt::with_distributed_task_progress_handler] but with an in-place
+    /// mutation.
+    fn set_distributed_task_progress_handler<T: TaskProgressHandler>(&mut self, handler: T);
+
+    /// Registers a handler that runs on the coordinator for each [`crate::TaskReport`] of each
+    /// task: its channel opening, each progress sample, and its channel closing.
+    ///
+    /// Register this handler on the coordinating session.
+    fn with_distributed_task_report_handler<T: TaskReportHandler>(mut self, handler: T) -> Self {
+        self.set_distributed_task_report_handler(handler);
+        self
+    }
+
+    /// Same as [TaskProgressExt::with_distributed_task_report_handler] but with an in-place
+    /// mutation.
+    fn set_distributed_task_report_handler<T: TaskReportHandler>(&mut self, handler: T);
+}
+
+impl TaskProgressExt for SessionConfig {
+    fn set_distributed_task_progress_handler<H: TaskProgressHandler>(&mut self, h: H) {
+        TaskProgressHandlers::push_custom(self, Arc::new(h));
+    }
+
+    fn set_distributed_task_report_handler<H: TaskReportHandler>(&mut self, h: H) {
+        TaskReportHandlers::push_custom(self, Arc::new(h));
+    }
+}
+
+impl TaskProgressExt for SessionStateBuilder {
+    fn set_distributed_task_progress_handler<H: TaskProgressHandler>(&mut self, h: H) {
+        let config = self.config().get_or_insert_default();
+        config.set_distributed_task_progress_handler(h);
+    }
+
+    fn set_distributed_task_report_handler<H: TaskReportHandler>(&mut self, h: H) {
+        let config = self.config().get_or_insert_default();
+        config.set_distributed_task_report_handler(h);
     }
 }

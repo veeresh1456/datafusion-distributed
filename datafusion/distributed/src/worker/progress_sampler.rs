@@ -1,6 +1,4 @@
 use crate::events::{TASK_PROGRESS_INTERVAL, TaskProgressHandlers};
-use crate::metrics::df_metrics_set_to_proto;
-use crate::metrics::generated::metrics as pb;
 use crate::{DistributedTaskContext, TaskKey, TaskProgress};
 use datafusion::execution::TaskContext;
 use datafusion::physical_plan::ExecutionPlan;
@@ -10,16 +8,14 @@ use tokio::sync::mpsc::Sender;
 use tokio::time::{Interval, MissedTickBehavior, interval};
 
 /// Samples a task's progress with its worker's [crate::TaskProgressHandler]s and sends the
-/// samples that changed to the coordinator.
+/// samples they fill to the coordinator. A handler returns no metrics when nothing changed, so
+/// the sampler neither compares nor encodes anything it doesn't send.
 pub(super) struct ProgressSampler {
     key: TaskKey,
     d_ctx: DistributedTaskContext,
     task_ctx: Arc<TaskContext>,
     /// Absent when no handler is registered: the task is then never sampled.
     interval: Option<Interval>,
-    /// The last sample sent, encoded, so that a handler returning live counters still compares
-    /// by value.
-    last: pb::MetricsSet,
     tx: Sender<TaskProgress>,
 }
 
@@ -40,7 +36,6 @@ impl ProgressSampler {
             d_ctx,
             task_ctx,
             interval,
-            last: pb::MetricsSet::default(),
             tx,
         }
     }
@@ -55,26 +50,20 @@ impl ProgressSampler {
         }
     }
 
-    /// Sends the task's counts if they changed since the last sample sent. A sample is skipped
-    /// while the coordinator has not read the previous one: the next one carries newer totals.
+    /// Sends the task's sample unless it is empty. A sample is dropped while the coordinator has
+    /// not read the previous one: the next one carries newer totals.
     pub(super) fn sample(&mut self, plan: &Arc<dyn ExecutionPlan>) {
         let metrics = self.handle(plan, false);
-        let encoded = df_metrics_set_to_proto(&metrics).ok();
-        if encoded.as_ref() == Some(&self.last) {
+        if metrics.iter().next().is_none() {
             return;
         }
-        let progress = TaskProgress {
+        let _ = self.tx.try_send(TaskProgress {
             metrics,
             finished: false,
-        };
-        if self.tx.try_send(progress).is_ok()
-            && let Some(encoded) = encoded
-        {
-            self.last = encoded;
-        }
+        });
     }
 
-    /// Sends the task's last sample, changed or not, so that the coordinator knows the task's
+    /// Sends the task's last sample, empty or not, so that the coordinator knows the task's
     /// counts are final.
     pub(super) async fn finish(mut self, plan: &Arc<dyn ExecutionPlan>) {
         if self.interval.take().is_none() {
@@ -103,7 +92,7 @@ impl ProgressSampler {
 mod tests {
     use super::*;
     use crate::{
-        DistributedExt, TaskProgressEvent, TaskProgressEventResponse, TaskProgressHandler,
+        TaskProgressEvent, TaskProgressEventResponse, TaskProgressExt, TaskProgressHandler,
     };
     use datafusion::arrow::datatypes::Schema;
     use datafusion::common::Result;
@@ -116,22 +105,16 @@ mod tests {
     use tokio::sync::mpsc::error::TryRecvError;
     use uuid::Uuid;
 
-    /// Reports `rows_read`, a counter the test moves, through the same live `Count` every time,
-    /// as an operator's metrics would be: the sampler must compare values, not instances.
-    fn live_count(rows_read: Arc<AtomicUsize>) -> impl TaskProgressHandler {
-        let count = Count::new();
-        move |_ev: TaskProgressEvent<'_>| -> Result<TaskProgressEventResponse> {
-            count.add(rows_read.load(Ordering::Relaxed) - count.value());
-            Ok(TaskProgressEventResponse::new(rows_read_metrics(count.clone())))
-        }
-    }
-
-    /// Reports `rows_read` through a new `Count` each time, a snapshot.
-    fn snapshot(rows_read: Arc<AtomicUsize>) -> impl TaskProgressHandler {
+    /// Reports `rows_read`, a counter the test moves, or no metrics while it is 0: nothing new.
+    fn counter(rows_read: Arc<AtomicUsize>) -> impl TaskProgressHandler {
         move |_ev: TaskProgressEvent<'_>| -> Result<TaskProgressEventResponse> {
             let count = Count::new();
             count.add(rows_read.load(Ordering::Relaxed));
-            Ok(TaskProgressEventResponse::new(rows_read_metrics(count)))
+            let metrics = match count.value() {
+                0 => MetricsSet::new(),
+                _ => rows_read_metrics(count),
+            };
+            Ok(TaskProgressEventResponse::new(metrics))
         }
     }
 
@@ -180,54 +163,45 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_sample_is_sent_only_when_its_counts_change() {
-        let counter = Arc::new(AtomicUsize::new(5));
-        let (mut sampler, mut rx) = sampler(live_count(Arc::clone(&counter)));
+    async fn an_empty_sample_is_not_sent() {
+        let rows = Arc::new(AtomicUsize::new(0));
+        let (mut sampler, mut rx) = sampler(counter(Arc::clone(&rows)));
         let plan = plan();
-
-        sampler.sample(&plan);
-        let first = rx.try_recv().expect("the first sample is sent");
-        assert_eq!((rows_read(&first), first.finished), (Some(5), false));
 
         sampler.sample(&plan);
         assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
 
-        counter.store(8, Ordering::Relaxed);
+        rows.store(5, Ordering::Relaxed);
         sampler.sample(&plan);
-        let changed = rx.try_recv().expect("a changed sample is sent");
-        assert_eq!((rows_read(&changed), changed.finished), (Some(8), false));
+        let sent = rx.try_recv().expect("a filled sample is sent");
+        assert_eq!((rows_read(&sent), sent.finished), (Some(5), false));
     }
 
     #[tokio::test]
-    async fn a_sample_the_coordinator_has_not_read_holds_back_the_next() {
-        let counter = Arc::new(AtomicUsize::new(1));
-        let (mut sampler, mut rx) = sampler(snapshot(Arc::clone(&counter)));
+    async fn a_sample_the_coordinator_has_not_read_drops_the_next() {
+        let rows = Arc::new(AtomicUsize::new(1));
+        let (mut sampler, mut rx) = sampler(counter(Arc::clone(&rows)));
         let plan = plan();
 
         sampler.sample(&plan);
-        counter.store(2, Ordering::Relaxed);
+        rows.store(2, Ordering::Relaxed);
         sampler.sample(&plan);
-        counter.store(3, Ordering::Relaxed);
+        rows.store(3, Ordering::Relaxed);
         let unread = rx.try_recv().expect("the first sample is queued");
         assert_eq!(rows_read(&unread), Some(1));
 
-        // The skipped sample was not recorded as sent, so the next one carries the newest total.
         sampler.sample(&plan);
         let next = rx.try_recv().expect("the next sample is sent");
         assert_eq!(rows_read(&next), Some(3));
     }
 
     #[tokio::test]
-    async fn the_last_sample_is_sent_even_when_unchanged() {
-        let counter = Arc::new(AtomicUsize::new(4));
-        let (mut sampler, mut rx) = sampler(snapshot(Arc::clone(&counter)));
-        let plan = plan();
-
-        sampler.sample(&plan);
-        rx.try_recv().expect("the first sample is sent");
-        sampler.finish(&plan).await;
+    async fn the_last_sample_is_sent_even_when_empty() {
+        let rows = Arc::new(AtomicUsize::new(0));
+        let (sampler, mut rx) = sampler(counter(Arc::clone(&rows)));
+        sampler.finish(&plan()).await;
         let last = rx.try_recv().expect("the last sample is sent");
-        assert_eq!((rows_read(&last), last.finished), (Some(4), true));
+        assert_eq!((rows_read(&last), last.finished), (None, true));
         assert!(matches!(rx.try_recv(), Err(TryRecvError::Disconnected)));
     }
 

@@ -7,7 +7,7 @@ mod tests {
     use datafusion_distributed::test_utils::parquet::register_parquet_tables;
     use datafusion_distributed::{
         DefaultSessionBuilder, DistributedExt, MappedWorkerSessionBuilderExt, TaskProgressEvent,
-        TaskProgressEventResponse, TaskReport, TaskReportEvent, TaskReportHandler,
+        TaskProgressEventResponse, TaskProgressExt, TaskReport, TaskReportEvent, TaskReportHandler,
         assert_snapshot,
     };
     use futures::StreamExt;
@@ -34,7 +34,12 @@ mod tests {
         });
         let mut ctx = start_configured_in_memory_context(3, session_builder, |worker| worker).await;
         let reports = RecordedReports::default();
-        ctx.set_distributed_task_report_handler(reports.recorder());
+        let config = ctx.state_ref();
+        let mut config = config.write();
+        config
+            .config_mut()
+            .set_distributed_task_report_handler(reports.recorder());
+        drop(config);
         ctx.set_distributed_metrics_collection(false)?;
         register_parquet_tables(&ctx).await?;
 
@@ -67,9 +72,14 @@ mod tests {
                 })
                 .build())
         });
-        let mut ctx = start_configured_in_memory_context(3, session_builder, |worker| worker).await;
+        let ctx = start_configured_in_memory_context(3, session_builder, |worker| worker).await;
         let reports = RecordedReports::default();
-        ctx.set_distributed_task_report_handler(reports.recorder());
+        let config = ctx.state_ref();
+        let mut config = config.write();
+        config
+            .config_mut()
+            .set_distributed_task_report_handler(reports.recorder());
+        drop(config);
         register_parquet_tables(&ctx).await?;
 
         let plan = ctx

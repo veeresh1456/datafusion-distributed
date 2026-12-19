@@ -43,9 +43,10 @@ impl TaskProgressEventResponse {
 /// once more when the coordinator closes it.
 ///
 /// Every registered handler runs, and the metrics they return are sent together to the
-/// coordinator, whether or not `DistributedConfig.collect_metrics` is enabled. A periodic sample
-/// equal to the last one sent is not sent; the last sample always is. A handler returning an
-/// error contributes nothing. A task whose plan could not be set up is never sampled.
+/// coordinator, whether or not `DistributedConfig.collect_metrics` is enabled. A handler returns
+/// no metrics when nothing changed: a periodic sample with none is not sent, and the last sample
+/// always is. A handler returning an error contributes nothing. A task whose plan could not be set
+/// up is never sampled.
 ///
 /// The handler is not `async`: it runs inline, so it must not wait on I/O.
 pub trait TaskProgressHandler: Send + Sync + 'static {
