@@ -1,4 +1,5 @@
 use super::*;
+use crate::execution_plans::shuffle_batches::tests::nested;
 use datafusion::arrow::array::{Int64Array, StringArray, StringViewArray};
 use datafusion::arrow::datatypes::Int64Type;
 use datafusion::common::ScalarValue;
@@ -172,6 +173,36 @@ async fn each_output_batch_holds_only_its_own_rows() {
         }
     }
     assert_eq!(rows_seen, 200);
+}
+
+/// The same for views inside a struct (a jsonb value) and a list, which `take` leaves pointing at
+/// the whole input batch: over a cluster's outputs each would send every document of the batch.
+/// Every value, null and empty list arrives as it was.
+#[tokio::test]
+async fn each_output_batch_of_nested_views_holds_only_its_own_rows() {
+    let parent = nested(0, 96, 10 * 1024);
+    let parent_bytes = parent.get_array_memory_size();
+    let schema = parent.schema();
+    let input =
+        MemorySourceConfig::try_new_exec(&[vec![parent.clone()]], Arc::clone(&schema), None)
+            .unwrap();
+    let hash = Partitioning::Hash(vec![col("id", &schema).unwrap()], 16);
+    let head = head(input, hash);
+    let ctx = SessionContext::new().task_ctx();
+    let mut rows_seen = 0;
+    for partition in 0..16 {
+        let mut stream = head.execute(partition, Arc::clone(&ctx)).unwrap();
+        while let Some(batch) = stream.next().await {
+            let batch = batch.unwrap();
+            let held = batch.get_array_memory_size();
+            assert!(held < parent_bytes / 4, "{held} of {parent_bytes}");
+            for (row, id) in ids(&batch).enumerate() {
+                assert_eq!(batch.slice(row, 1), parent.slice(id as usize, 1));
+            }
+            rows_seen += batch.num_rows();
+        }
+    }
+    assert_eq!(rows_seen, 96);
 }
 
 /// An input that yields one batch, then fails.

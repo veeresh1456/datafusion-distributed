@@ -23,7 +23,8 @@ pub use network_coalesce::NetworkCoalesceExec;
 pub use network_shuffle::{NetworkShuffleExec, PRODUCER_SALT_DEFAULT, ShuffleMode};
 pub use sampler::SamplerExec;
 pub(crate) use shuffle_batches::{
-    ShuffleBatches, batch_bytes, compacted, message_bytes, message_bytes_for, uncoalesced,
+    ShuffleBatches, batch_bytes, compacted, message_bytes, message_bytes_for, own_bytes,
+    uncoalesced,
 };
 pub(crate) use shuffle_bound::task_buffer_bytes;
 pub(crate) use shuffle_head::producer_head;

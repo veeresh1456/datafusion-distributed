@@ -36,8 +36,7 @@
 
 use crate::common::require_one_child;
 use crate::execution_plans::shuffle_bound::{Bound, Queued, Turn, task_buffer_bytes};
-use crate::execution_plans::{batch_bytes, message_bytes_for, uncoalesced};
-use arrow_select::dictionary::garbage_collect_any_dictionary;
+use crate::execution_plans::{batch_bytes, message_bytes_for, own_bytes, uncoalesced};
 use datafusion::arrow::array::{
     ArrayRef, AsArray, RecordBatch, RecordBatchOptions, UInt32Array, new_null_array,
 };
@@ -353,7 +352,7 @@ impl Splitter {
 
 /// `batch`'s rows at `ids`, each column in buffers of its own: `take` copies a column's rows, and
 /// a view array's bytes and a dictionary's used values, which `take` leaves shared with `batch`,
-/// are copied too. The batch then pins no buffer of `batch`.
+/// are copied too ([own_bytes]). The batch then pins no buffer of `batch`.
 fn owned(batch: &RecordBatch, ids: &UInt32Array) -> Result<RecordBatch> {
     let columns = take_arrays(batch.columns(), ids, None)?
         .into_iter()
@@ -365,19 +364,6 @@ fn owned(batch: &RecordBatch, ids: &UInt32Array) -> Result<RecordBatch> {
         columns,
         &options,
     )?)
-}
-
-fn own_bytes(array: ArrayRef) -> Result<ArrayRef> {
-    if let Some(strings) = array.as_string_view_opt() {
-        return Ok(Arc::new(strings.gc()));
-    }
-    if let Some(bytes) = array.as_binary_view_opt() {
-        return Ok(Arc::new(bytes.gc()));
-    }
-    if let Some(dictionary) = array.as_any_dictionary_opt() {
-        return Ok(garbage_collect_any_dictionary(dictionary)?);
-    }
-    Ok(array)
 }
 
 /// An input task's handle on one output: its queue until the output's stream is dropped, and

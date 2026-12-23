@@ -12,10 +12,10 @@
 
 use arrow_select::dictionary::garbage_collect_any_dictionary;
 use datafusion::arrow::array::{
-    Array, ArrayRef, AsArray, RecordBatch, RecordBatchOptions, UInt64Array,
+    Array, ArrayRef, AsArray, ListArray, RecordBatch, RecordBatchOptions, StructArray, UInt64Array,
 };
 use datafusion::arrow::compute::{concat_batches, take};
-use datafusion::arrow::datatypes::SchemaRef;
+use datafusion::arrow::datatypes::{DataType, SchemaRef};
 use datafusion::common::Result;
 use datafusion::execution::memory_pool::MemoryReservation;
 use datafusion::execution::{RecordBatchStream, SendableRecordBatchStream};
@@ -186,7 +186,8 @@ pub(crate) fn batch_bytes(batch: &RecordBatch) -> usize {
 
 /// `batch` with each column that pins more than [MAX_PINNED_RATIO] times its own bytes copied into
 /// buffers of its own: dictionaries keep only the values their keys use, view arrays only the bytes
-/// their views point at, and other arrays only their rows. A compact column passes as it is.
+/// their views point at, a struct's and a list's among them, and other arrays only their rows. A
+/// compact column passes as it is.
 pub(crate) fn compacted(batch: RecordBatch) -> Result<RecordBatch> {
     let (schema, columns, rows) = batch.into_parts();
     let columns = columns
@@ -215,11 +216,42 @@ fn compact_column(array: ArrayRef) -> Result<ArrayRef> {
         return Ok(Arc::new(bytes.gc()));
     }
     let rows = UInt64Array::from_iter_values(0..array.len() as u64);
-    Ok(take(array.as_ref(), &rows, None)?)
+    own_bytes(take(array.as_ref(), &rows, None)?)
+}
+
+/// `array`, made by `take`, sharing no buffer with the array its rows came from: `take` leaves a
+/// view array's bytes and a dictionary's values shared, also those inside a struct (a jsonb value
+/// is one of two view arrays) or a list. Peer: DataFusion's spill, which compacts nested views so
+/// (`gc_view_arrays`, private to it).
+pub(crate) fn own_bytes(array: ArrayRef) -> Result<ArrayRef> {
+    if let Some(strings) = array.as_string_view_opt() {
+        return Ok(Arc::new(strings.gc()));
+    }
+    if let Some(bytes) = array.as_binary_view_opt() {
+        return Ok(Arc::new(bytes.gc()));
+    }
+    if let Some(dictionary) = array.as_any_dictionary_opt() {
+        return Ok(garbage_collect_any_dictionary(dictionary)?);
+    }
+    if let Some(parts) = array.as_struct_opt() {
+        let columns = parts.columns().iter().cloned().map(own_bytes);
+        let columns = columns.collect::<Result<Vec<_>>>()?;
+        let (fields, nulls) = (parts.fields().clone(), parts.nulls().cloned());
+        let own = StructArray::try_new_with_length(fields, columns, nulls, parts.len())?;
+        return Ok(Arc::new(own));
+    }
+    if let (Some(list), DataType::List(field)) = (array.as_list_opt::<i32>(), array.data_type()) {
+        let (offsets, nulls) = (list.offsets().clone(), list.nulls().cloned());
+        let elements = own_bytes(Arc::clone(list.values()))?;
+        let own = ListArray::try_new(Arc::clone(field), offsets, elements, nulls)?;
+        return Ok(Arc::new(own));
+    }
+    Ok(array)
 }
 
 /// A view array's views and the bytes they point at past the inline ones (a slice keeps every
-/// data buffer of its parent); any other array's sliced buffers (`get_slice_memory_size`).
+/// data buffer of its parent); a struct's parts and a list's offsets and its rows' elements,
+/// measured the same way; any other array's sliced buffers (`get_slice_memory_size`).
 fn array_bytes(array: &dyn Array) -> usize {
     let views = array.len() * size_of::<u128>();
     if let Some(strings) = array.as_string_view_opt() {
@@ -227,6 +259,17 @@ fn array_bytes(array: &dyn Array) -> usize {
     }
     if let Some(bytes) = array.as_binary_view_opt() {
         return views + bytes.total_buffer_bytes_used();
+    }
+    let nulls = array.nulls().map_or(0, |_| array.len().div_ceil(8));
+    if let Some(parts) = array.as_struct_opt() {
+        let parts = parts.columns().iter().map(|part| array_bytes(part));
+        return nulls + parts.sum::<usize>();
+    }
+    if let Some(list) = array.as_list_opt::<i32>() {
+        let offsets = list.value_offsets();
+        let (from, to) = (offsets[0] as usize, offsets[list.len()] as usize);
+        let elements = list.values().slice(from, to - from);
+        return nulls + size_of_val(offsets) + array_bytes(&elements);
     }
     array
         .to_data()
@@ -274,10 +317,11 @@ impl RecordBatchStream for ShuffleBatches {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
-    use datafusion::arrow::array::{Int64Array, StringArray};
-    use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::arrow::array::{Int64Array, StringArray, StringViewArray};
+    use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer};
+    use datafusion::arrow::datatypes::{Field, Fields, Schema};
     use datafusion::datasource::memory::MemorySourceConfig;
     use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, UnboundedMemoryPool};
     use datafusion::physical_expr::Partitioning;
@@ -294,6 +338,40 @@ mod tests {
         let ids = Int64Array::from_iter_values(first..first + rows as i64);
         let strings = StringArray::from_iter_values((0..rows).map(|_| "x".repeat(width)));
         RecordBatch::try_new(schema, vec![Arc::new(ids), Arc::new(strings)]).unwrap()
+    }
+
+    /// `rows` rows from `first` on: an id; a struct of a `width`-byte view, as a jsonb value is one
+    /// of two, null on every fifth row; and a list of such views, null on every seventh row, else
+    /// of none, one or two.
+    pub(in crate::execution_plans) fn nested(first: i64, rows: usize, width: usize) -> RecordBatch {
+        let ids: Vec<i64> = (first..first + rows as i64).collect();
+        let value = |id: i64| format!("{id:0width$}");
+        let fields = Fields::from(vec![Field::new("v", DataType::Utf8View, false)]);
+        let values = StringViewArray::from_iter_values(ids.iter().map(|id| value(*id)));
+        let present = NullBuffer::from_iter(ids.iter().map(|id| id % 5 != 0));
+        let structs = StructArray::new(fields.clone(), vec![Arc::new(values)], Some(present));
+        let elements = |id: i64| if id % 7 == 0 { 0 } else { (id % 3) as usize };
+        let item = Arc::new(Field::new("item", DataType::Utf8View, false));
+        let items = ids
+            .iter()
+            .flat_map(|id| std::iter::repeat_n(value(*id), elements(*id)));
+        let lists = ListArray::new(
+            Arc::clone(&item),
+            OffsetBuffer::from_lengths(ids.iter().map(|id| elements(*id))),
+            Arc::new(StringViewArray::from_iter_values(items)),
+            Some(NullBuffer::from_iter(ids.iter().map(|id| id % 7 != 0))),
+        );
+        let schema = Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("j", DataType::Struct(fields), true),
+            Field::new("l", DataType::List(item), true),
+        ]);
+        let columns: Vec<ArrayRef> = vec![
+            Arc::new(Int64Array::from(ids)),
+            Arc::new(structs),
+            Arc::new(lists),
+        ];
+        RecordBatch::try_new(Arc::new(schema), columns).unwrap()
     }
 
     /// The uncoalesced head passes each input batch's rows for an output through as one batch:
@@ -370,5 +448,34 @@ mod tests {
             assert!(held < parent_bytes / 4, "{held}");
         }
         assert_eq!(rows, 100);
+    }
+
+    /// A slice's views inside a struct (a jsonb value) or a list point at its parent's whole
+    /// buffers too, and Flight sends whole buffers: a message of a few wide documents would carry,
+    /// and its producer reserve, every document of the batch they came in. Each batch leaves
+    /// holding about its own rows' bytes, with every value, null and empty list as it was.
+    #[tokio::test]
+    async fn a_producers_nested_views_leave_holding_only_their_own_rows() {
+        let parent = nested(0, 96, 10 * 1024);
+        let parent_bytes = parent.get_array_memory_size();
+        let slices: Vec<_> = (0..12).map(|i| Ok(parent.slice(i * 8, 8))).collect();
+        let input = Box::pin(RecordBatchStreamAdapter::new(
+            parent.schema(),
+            futures::stream::iter(slices),
+        ));
+        let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+        let reservation = MemoryConsumer::new("test").register(&pool);
+        let mut batches = ShuffleBatches::new(input, 64 * 1024, 8192, reservation).compacting();
+        let mut sent = Vec::new();
+        while let Some(batch) = batches.next().await {
+            let batch = batch.unwrap();
+            let held = batch.get_array_memory_size();
+            assert!(held < parent_bytes / 4, "{held} of {parent_bytes}");
+            let reserved = pool.reserved();
+            assert!(reserved < parent_bytes / 4, "{reserved} of {parent_bytes}");
+            sent.push(batch);
+        }
+        assert_eq!(concat_batches(&parent.schema(), &sent).unwrap(), parent);
+        assert_eq!(pool.reserved(), 0);
     }
 }
