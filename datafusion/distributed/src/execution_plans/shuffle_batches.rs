@@ -233,19 +233,6 @@ pub(crate) fn own_bytes(array: ArrayRef) -> Result<ArrayRef> {
     if let Some(dictionary) = array.as_any_dictionary_opt() {
         return Ok(garbage_collect_any_dictionary(dictionary)?);
     }
-    if let Some(parts) = array.as_struct_opt() {
-        let columns = parts.columns().iter().cloned().map(own_bytes);
-        let columns = columns.collect::<Result<Vec<_>>>()?;
-        let (fields, nulls) = (parts.fields().clone(), parts.nulls().cloned());
-        let own = StructArray::try_new_with_length(fields, columns, nulls, parts.len())?;
-        return Ok(Arc::new(own));
-    }
-    if let (Some(list), DataType::List(field)) = (array.as_list_opt::<i32>(), array.data_type()) {
-        let (offsets, nulls) = (list.offsets().clone(), list.nulls().cloned());
-        let elements = own_bytes(Arc::clone(list.values()))?;
-        let own = ListArray::try_new(Arc::clone(field), offsets, elements, nulls)?;
-        return Ok(Arc::new(own));
-    }
     Ok(array)
 }
 
