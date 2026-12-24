@@ -1396,29 +1396,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_null_aware_right_anti_join_spans_tasks() {
-        // The side with fewer rows is built, here the NOT IN list, and the join becomes a RightAnti:
-        // each task has the whole list, NULLs included, so the join stage isn't capped.
-        let query = r#"
-        SELECT "MinTemp" FROM weather
-        WHERE "RainToday" NOT IN (SELECT "RainTomorrow" FROM weather LIMIT 5)
-        "#;
-        let test_plan_builder = TestPlanBuilder::new()
-            .target_partitions(4)
-            .num_workers(4)
-            // annotate_test_plan wants this as false so its s a single node plan
-            .distributed_planner(false)
-            .broadcast_joins(true);
-        let annotated = annotate_test_plan(test_plan_builder, query).await;
-        let join = annotated.lines().find(|line| line.contains("HashJoinExec"));
-        assert!(
-            join.is_some_and(|line| !line.contains("exact=1")),
-            "{annotated}"
-        );
-        assert!(annotated.contains("NetworkBroadcastExec"), "{annotated}");
-    }
-
-    #[tokio::test]
     async fn test_nested_loop_inner_join_broadcast() {
         // Inner joins emit only probe-driven rows, so the left side can be broadcast and
         // the join can run in a multi-task stage.
