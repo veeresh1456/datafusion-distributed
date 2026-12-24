@@ -292,18 +292,17 @@ async fn _inject_network_boundaries(
         }
     } else if let Some(node) = plan.downcast_ref::<HashJoinExec>()
         && node.mode == PartitionMode::CollectLeft
-        && (!broadcast_joins_enabled
-            || node.null_aware
-            || !is_left_broadcast_safe(node.join_type()))
+        && (!broadcast_joins_enabled || !is_left_broadcast_safe(node.join_type()))
     {
         // A CollectLeft join collects its entire build side in every task, so it can only run in
         // a multi-task stage when [insert_broadcast_execs] broadcast the build side. That is not
-        // possible when broadcast joins are disabled, nor for null-aware anti joins, whose
-        // NULL-existence checks live in process-local shared state that cannot span tasks in any
-        // orientation. Most other build-side-emitting join types were already rewritten to Partitioned
-        // by [normalize_collect_joins], so they never reach this arm. `!is_left_broadcast_safe()`
-        // captures any remaining types that were not rewritten (for instance, cases where both
-        // sides have one output partition).
+        // possible when broadcast joins are disabled, nor for null-aware LeftAnti and LeftMark joins,
+        // whose build rows depend on every NULL of the probe side, which no single task sees. (A
+        // null-aware RightAnti join can span tasks: each probe row is decided by the build side
+        // alone, and each task has all of it.) Most other build-side-emitting join types were already
+        // rewritten to Partitioned by [normalize_collect_joins], so they never reach this arm.
+        // `!is_left_broadcast_safe()` captures any remaining types that were not rewritten (for
+        // instance, cases where both sides have one output partition).
         let mut task_count = TaskCountAnnotation::exact(NonZeroUsize::MIN, 0.0);
         for processed_child in &processed_children {
             task_count = task_count.merge(nb_ctx.task_count(processed_child)?)?
@@ -1394,6 +1393,29 @@ mod tests {
               DistributedLeafExec: task_count=TaskCountAnnotation: soft=4.00, exact=4
           DistributedLeafExec: task_count=TaskCountAnnotation: soft=4.00, exact=1
         ");
+    }
+
+    #[tokio::test]
+    async fn test_null_aware_right_anti_join_spans_tasks() {
+        // The side with fewer rows is built, here the NOT IN list, and the join becomes a RightAnti:
+        // each task has the whole list, NULLs included, so the join stage isn't capped.
+        let query = r#"
+        SELECT "MinTemp" FROM weather
+        WHERE "RainToday" NOT IN (SELECT "RainTomorrow" FROM weather LIMIT 5)
+        "#;
+        let test_plan_builder = TestPlanBuilder::new()
+            .target_partitions(4)
+            .num_workers(4)
+            // annotate_test_plan wants this as false so its s a single node plan
+            .distributed_planner(false)
+            .broadcast_joins(true);
+        let annotated = annotate_test_plan(test_plan_builder, query).await;
+        let join = annotated.lines().find(|line| line.contains("HashJoinExec"));
+        assert!(
+            join.is_some_and(|line| !line.contains("exact=1")),
+            "{annotated}"
+        );
+        assert!(annotated.contains("NetworkBroadcastExec"), "{annotated}");
     }
 
     #[tokio::test]
