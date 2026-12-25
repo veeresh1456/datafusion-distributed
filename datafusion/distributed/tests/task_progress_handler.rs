@@ -230,7 +230,7 @@ mod tests {
                 }
             })
             .await
-            .expect("timed out waiting for task reports")
+            .unwrap_or_else(|_| panic!("timed out waiting for task reports:\n{}", self.render()))
         }
 
         fn render(&self) -> String {
