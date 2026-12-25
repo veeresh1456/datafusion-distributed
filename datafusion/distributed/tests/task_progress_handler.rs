@@ -134,7 +134,8 @@ mod tests {
         let batch = RecordBatch::try_from_iter([("id", ids)])?;
         register_temp_parquet_table("ids", batch.schema(), vec![batch], &ctx).await?;
 
-        let query = ctx.sql("SELECT id FROM ids").await?;
+        // One small file without an order is read in one piece, by the coordinator alone.
+        let query = ctx.sql("SELECT id FROM ids WHERE id > 0 ORDER BY id").await?;
         let _running = SpawnedTask::spawn(query.collect());
 
         let ended = |task: usize, lines: &str| {
