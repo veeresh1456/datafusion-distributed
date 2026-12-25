@@ -9,6 +9,20 @@ use std::cell::RefCell;
 use std::future::Future;
 use std::sync::Arc;
 
+/// Applies `f` to the nodes of a stage's plan that run in the task of the passed
+/// [DistributedTaskContext], in pre-order. This is the order in which a task's metrics are
+/// collected on its worker, and assigned to the nodes of the plan on the coordinator.
+///
+/// A child of a [ChildrenIsolatorUnionExec] is visited only if it runs in the task, and with the
+/// [DistributedTaskContext] it runs with. The input of a network boundary is not visited.
+pub fn apply_with_dt_ctx(
+    plan: &Arc<dyn ExecutionPlan>,
+    ctx: DistributedTaskContext,
+    f: impl FnMut(&Arc<dyn ExecutionPlan>, DistributedTaskContext) -> Result<TreeNodeRecursion>,
+) -> Result<TreeNodeRecursion> {
+    plan.apply_with_dt_ctx(ctx, f)
+}
+
 pub(crate) trait TreeNodeExt {
     /// Recursively rewrite the node using `f` in a bottom-up (post-order)
     /// fashion, awaiting `f` for each node.

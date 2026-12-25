@@ -36,5 +36,6 @@ pub use task_progress::{
 };
 pub(crate) use worker_plan_rewrite::WorkerPlanRewriteHandlers;
 pub use worker_plan_rewrite::{
-    WorkerPlanRewriteEvent, WorkerPlanRewriteEventResponse, WorkerPlanRewriteHandler,
+    PlanMetricsCollector, WorkerPlanRewriteEvent, WorkerPlanRewriteEventResponse,
+    WorkerPlanRewriteHandler,
 };

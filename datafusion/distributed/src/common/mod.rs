@@ -15,6 +15,7 @@ pub use maybe_encoded::MaybeEncoded;
 pub(crate) use on_drop_stream::on_drop_stream;
 pub(crate) use once_lock::OnceLockResult;
 pub(crate) use recursion::TreeNodeExt;
+pub use recursion::apply_with_dt_ctx;
 pub(crate) use retry_outcome::RetryOutcome;
 pub(crate) use task_context_helpers::task_ctx_with_extension;
 pub(crate) use time::now_ns;

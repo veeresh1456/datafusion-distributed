@@ -5,18 +5,24 @@ mod tests {
     use arrow::record_batch::RecordBatch;
     use arrow::util::pretty::pretty_format_batches;
     use async_trait::async_trait;
+    use datafusion::common::tree_node::{
+        Transformed, TransformedResult, TreeNode, TreeNodeRecursion,
+    };
     use datafusion::common::{HashSet, Result, assert_contains, extensions_options, internal_err};
     use datafusion::config::ConfigExtension;
     use datafusion::error::DataFusionError;
     use datafusion::execution::{SessionState, SessionStateBuilder};
-    use datafusion::physical_plan::ExecutionPlan;
+    use datafusion::physical_plan::coop::CooperativeExec;
+    use datafusion::physical_plan::filter::FilterExec;
+    use datafusion::physical_plan::{ExecutionPlan, collect};
     use datafusion::prelude::{SessionConfig, SessionContext};
     use datafusion_distributed::test_utils::in_memory_channel_resolver::start_configured_in_memory_context;
     use datafusion_distributed::test_utils::session_context::register_temp_parquet_table;
     use datafusion_distributed::{
-        DistributedExt, MappedWorkerSessionBuilderExt, WorkerPlanRewriteEvent,
-        WorkerPlanRewriteEventResponse, WorkerPlanRewriteHandler, WorkerQueryContext,
-        assert_snapshot,
+        DefaultSessionBuilder, DistributedExt, DistributedMetricsFormat, DistributedTaskContext,
+        MappedWorkerSessionBuilderExt, WorkerPlanRewriteEvent, WorkerPlanRewriteEventResponse,
+        WorkerPlanRewriteHandler, WorkerQueryContext, apply_with_dt_ctx, assert_snapshot,
+        rewrite_distributed_plan_with_metrics,
     };
     use std::sync::Arc;
     use std::sync::Mutex;
@@ -110,6 +116,79 @@ mod tests {
         Ok(())
     }
 
+    /// The handler removes a filter that keeps every row, and adds a node above the sort. Without
+    /// `with_plan_metrics`, the sort's rows would be shown on the filter.
+    #[tokio::test]
+    async fn metrics_of_a_plan_with_another_topology_are_shown_on_the_received_nodes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let session_builder = DefaultSessionBuilder.map(|builder| {
+            Ok(builder
+                .with_distributed_worker_plan_rewrite_handler(
+                    |event: WorkerPlanRewriteEvent<'_>| {
+                        let Some(d_ctx) = event
+                            .session_config
+                            .get_extension::<DistributedTaskContext>()
+                        else {
+                            return internal_err!("missing DistributedTaskContext");
+                        };
+                        let received = node_names(&event.plan, *d_ctx)?;
+
+                        let rewritten = event
+                            .plan
+                            .transform_down(|node| {
+                                if let Some(filter) = node.downcast_ref::<FilterExec>() {
+                                    return Ok(Transformed::yes(Arc::clone(filter.input())));
+                                }
+                                Ok(Transformed::no(node))
+                            })
+                            .data()?;
+                        let rewritten = Arc::new(CooperativeExec::new(rewritten));
+
+                        Ok(
+                            WorkerPlanRewriteEventResponse::new(rewritten).with_plan_metrics(
+                                move |executed| {
+                                    received
+                                        .iter()
+                                        .map(|name| {
+                                            find_node(executed, name)
+                                                .and_then(|node| node.metrics())
+                                                .unwrap_or_default()
+                                        })
+                                        .collect()
+                                },
+                            ),
+                        )
+                    },
+                )
+                .build())
+        });
+        let ctx = start_configured_in_memory_context(3, session_builder, |worker| worker).await;
+        let _temp_file = register_hook_input_table(&ctx).await?;
+
+        let plan = ctx
+            .sql("SELECT id FROM hook_input WHERE id > 0 ORDER BY id")
+            .await?
+            .create_physical_plan()
+            .await?;
+        let batches = collect(Arc::clone(&plan), ctx.task_ctx()).await?;
+        assert_snapshot!(pretty_format_batches(&batches)?, @r"
++----+
+| id |
++----+
+| 1  |
+| 2  |
+| 3  |
++----+");
+
+        let plan =
+            rewrite_distributed_plan_with_metrics(plan, DistributedMetricsFormat::Aggregated)
+                .await?;
+        assert_eq!(output_rows(&plan, "SortExec"), Some(3));
+        assert_eq!(output_rows(&plan, "FilterExec"), None);
+
+        Ok(())
+    }
+
     #[derive(Default)]
     struct HookCalls {
         pending_plan_ids: HashSet<usize>,
@@ -164,6 +243,34 @@ mod tests {
 
     fn plan_identity(plan: &Arc<dyn ExecutionPlan>) -> usize {
         Arc::as_ptr(plan) as *const () as usize
+    }
+
+    fn node_names(
+        plan: &Arc<dyn ExecutionPlan>,
+        ctx: DistributedTaskContext,
+    ) -> Result<Vec<String>> {
+        let mut names = vec![];
+        apply_with_dt_ctx(plan, ctx, |node, _| {
+            names.push(node.name().to_string());
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        Ok(names)
+    }
+
+    fn find_node(plan: &Arc<dyn ExecutionPlan>, name: &str) -> Option<Arc<dyn ExecutionPlan>> {
+        if plan.name() == name {
+            return Some(Arc::clone(plan));
+        }
+        plan.children()
+            .into_iter()
+            .find_map(|child| find_node(child, name))
+    }
+
+    fn output_rows(plan: &Arc<dyn ExecutionPlan>, name: &str) -> Option<usize> {
+        find_node(plan, name)
+            .unwrap_or_else(|| panic!("{name} not found"))
+            .metrics()?
+            .output_rows()
     }
 
     async fn collect_hook_query(ctx: &SessionContext) -> Result<String> {

@@ -28,8 +28,8 @@ pub use distributed_planner::{
 pub use dynamic_filtering::rewrite_distributed_plan_with_dynamic_filters;
 pub use events::{
     CoordinatorToWorkerDialer, DesiredTaskCountEvent, DesiredTaskCountEventResponse,
-    DesiredTaskCountHandler, RouteTaskEvent, RouteTaskEventResponse, RouteTaskHandler,
-    ScaleUpLeafNodeEvent, ScaleUpLeafNodeEventResponse, ScaleUpLeafNodeHandler,
+    DesiredTaskCountHandler, PlanMetricsCollector, RouteTaskEvent, RouteTaskEventResponse,
+    RouteTaskHandler, ScaleUpLeafNodeEvent, ScaleUpLeafNodeEventResponse, ScaleUpLeafNodeHandler,
     TaskCountAnnotation, TaskFinishedEvent, TaskFinishedEventResponse, TaskFinishedHandler,
     TaskOutcome, TaskProgressEvent, TaskProgressEventResponse, TaskProgressHandler, TaskReport,
     TaskReportEvent, TaskReportHandler, WorkerPlanRewriteEvent, WorkerPlanRewriteEventResponse,
@@ -56,7 +56,7 @@ pub mod test_utils;
 pub use protocol::grpc;
 
 pub use codec::DistributedCodec;
-pub use common::MaybeEncoded;
+pub use common::{MaybeEncoded, apply_with_dt_ctx};
 pub use worker_resolver::{WorkerResolver, get_distributed_worker_resolver};
 
 pub use protocol::{

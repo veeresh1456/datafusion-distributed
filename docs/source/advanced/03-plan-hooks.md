@@ -48,12 +48,19 @@ previous one.
 Treat handlers as trusted, worker-local rewrites. Instrumentation and semantics-preserving
 physical optimizer rules that retain the stage topology are appropriate uses. A handler must:
 
-- Keep the same plan topology; do not add or remove nodes or edges.
+- Keep the same plan topology, or return a function that collects the task's metrics (see below).
 - Produce the same rows, including multiplicity, from every output partition.
 - Preserve the head node's output schema, partitioning, ordering, boundedness, and emission type.
 
 Intermediate nodes may change their output schema. If a handler returns an error, the distributed
 query fails when the coordinating context tries to execute that task.
+
+A worker sends its task's metrics as one set per plan node, and the coordinating context assigns
+them to the nodes of its own plan by position. A handler that adds or removes nodes moves every
+set after them, so it returns `WorkerPlanRewriteEventResponse::with_plan_metrics` with a function
+that is called when the task finishes. The function receives the executed plan and returns one
+`MetricsSet` for each node of the plan the handler received, in the order in which
+`apply_with_dt_ctx` visits them with the task's `DistributedTaskContext`.
 
 ```{note}
 A worker plan rewrite handler acts on a single worker's copy of a stage, after distribution has

@@ -108,11 +108,11 @@ impl Worker {
                 plan,
                 session_config: session_state.config(),
             };
-            let plan = WorkerPlanRewriteHandlers::handle(ev).await?.plan;
+            let rewritten = WorkerPlanRewriteHandlers::handle(ev).await?;
 
             // Initialize partition count to the number of partitions in the stage
-            Ok::<_, DataFusionError>(TaskData {
-                base_plan: plan,
+            let task_data = TaskData {
+                base_plan: rewritten.plan,
                 final_plan: Arc::new(OnceLock::new()),
                 task_ctx,
                 metrics_tx: match collect_metrics {
@@ -125,10 +125,14 @@ impl Worker {
                 },
                 task_data_metrics: Arc::new(TaskDataMetrics::new(request.query_start_time_ns)),
                 outcome_tracker: Default::default(),
-            })
+            };
+            Ok::<_, DataFusionError>((task_data, rewritten.plan_metrics))
         };
 
-        let task_data_result = task_data().await.map_err(Arc::new);
+        let (task_data_result, plan_metrics) = match task_data().await {
+            Ok((task_data, plan_metrics)) => (Ok(task_data), plan_metrics),
+            Err(err) => (Err(Arc::new(err)), None),
+        };
 
         entry
             .write(task_data_result.clone())
@@ -291,15 +295,22 @@ impl Worker {
                     outcome,
                 );
                 if let Some(metrics_tx) = metrics_tx {
-                    let mut pre_order_plan_metrics = vec![];
-                    let _ = plan.apply_with_dt_ctx(d_ctx, |node, _| {
-                        let metrics = node.metrics().unwrap_or_default();
-                        pre_order_plan_metrics.push(match aggregate_metrics {
-                            true => aggregate_by_name(&metrics),
-                            false => metrics,
-                        });
-                        Ok(TreeNodeRecursion::Continue)
-                    });
+                    let mut pre_order_plan_metrics = match plan_metrics {
+                        Some(plan_metrics) => plan_metrics(plan),
+                        None => {
+                            let mut plan_metrics = vec![];
+                            let _ = plan.apply_with_dt_ctx(d_ctx, |node, _| {
+                                plan_metrics.push(node.metrics().unwrap_or_default());
+                                Ok(TreeNodeRecursion::Continue)
+                            });
+                            plan_metrics
+                        }
+                    };
+                    if aggregate_metrics {
+                        for metrics in &mut pre_order_plan_metrics {
+                            *metrics = aggregate_by_name(metrics);
+                        }
+                    }
 
                     let mut task_metrics = task_data_metrics.to_metrics_set();
                     task_metrics.extend(task_finished_metrics);
