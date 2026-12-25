@@ -22,8 +22,14 @@ pub struct TaskProgressEvent<'a> {
     pub task_context: DistributedTaskContext,
     /// The configuration of the worker session that executes the plan.
     pub session_config: &'a SessionConfig,
-    /// Whether this is the task's last sample, taken when the coordinator closes its channel.
+    /// Whether this is the task's last sample, taken when the coordinator closes its channel,
+    /// which is when the whole query ends.
     pub finished: bool,
+    /// Whether the task has nothing left to do: every partition stream ended, failed or was
+    /// dropped by its consumer, as when a `LIMIT` is satisfied. It is usually set in periodic
+    /// samples, as the rest of the query runs on, and stays set. False while a partition was not
+    /// executed yet, so a task with a partition that nobody reads never sets it.
+    pub ended: bool,
 }
 
 /// The counts produced by a [`TaskProgressHandler`].
@@ -45,8 +51,9 @@ impl TaskProgressEventResponse {
 /// Every registered handler runs, and the metrics they return are sent together to the
 /// coordinator, whether or not `DistributedConfig.collect_metrics` is enabled. A handler returns
 /// no metrics when nothing changed: a periodic sample with none is not sent, and the last sample
-/// always is. A handler returning an error contributes nothing. A task whose plan could not be set
-/// up is never sampled.
+/// always is. No periodic sample is taken while the coordinator has not read the previous one, so
+/// what a handler returns is always sent. A handler returning an error contributes nothing. A task
+/// whose plan could not be set up is never sampled.
 ///
 /// The handler is not `async`: it runs inline, so it must not wait on I/O.
 pub trait TaskProgressHandler: Send + Sync + 'static {
@@ -84,6 +91,7 @@ impl TaskProgressHandlers {
         task_context: DistributedTaskContext,
         session_config: &SessionConfig,
         finished: bool,
+        ended: bool,
     ) -> MetricsSet {
         let mut metrics = MetricsSet::new();
         let Some(handlers) = session_config.get_extension::<Self>() else {
@@ -96,6 +104,7 @@ impl TaskProgressHandlers {
                 task_context,
                 session_config,
                 finished,
+                ended,
             };
             if let Ok(response) = handler.handle(ev) {
                 metrics.extend(response.metrics);

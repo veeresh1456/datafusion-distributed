@@ -103,6 +103,52 @@ mod tests {
         Ok(())
     }
 
+    /// flights_1m is a single file, so tasks 1 and 2 are assigned no rows and end at once. Holding
+    /// the query's stream after one batch keeps task 0 running, and with it the query.
+    #[tokio::test]
+    async fn a_task_reports_its_end_while_the_query_runs_on() -> Result<(), Box<dyn Error>> {
+        let session_builder = DefaultSessionBuilder.map(|builder| {
+            Ok(builder
+                .with_distributed_task_progress_handler(|ev: TaskProgressEvent<'_>| {
+                    Ok(TaskProgressEventResponse::new(match ev.ended {
+                        true => tasks_metric(ev.finished),
+                        false => MetricsSet::new(),
+                    }))
+                })
+                .build())
+        });
+        let ctx = start_configured_in_memory_context(3, session_builder, |worker| worker).await;
+        let reports = RecordedReports::default();
+        let config = ctx.state_ref();
+        let mut config = config.write();
+        config
+            .config_mut()
+            .set_distributed_task_report_handler(reports.recorder());
+        drop(config);
+        register_parquet_tables(&ctx).await?;
+
+        let plan = ctx
+            .sql("SELECT * FROM flights_1m")
+            .await?
+            .create_physical_plan()
+            .await?;
+        let mut stream = execute_stream(plan, ctx.task_ctx())?;
+        stream.next().await.transpose()?;
+
+        let ended = |task: usize, lines: &str| {
+            lines.contains(&format!(
+                "stage 1 task {task}: Opened, Progress finished=false"
+            ))
+        };
+        let running = reports
+            .wait_for(|lines| ended(1, lines) && ended(2, lines))
+            .await;
+        assert!(!ended(0, &running), "{running}");
+        assert!(!running.contains("Closed"), "{running}");
+        drop(stream);
+        Ok(())
+    }
+
     /// One Count, `last_samples`: 1 in a task's last sample, 0 before it.
     fn tasks_metric(finished: bool) -> MetricsSet {
         let count = Count::new();

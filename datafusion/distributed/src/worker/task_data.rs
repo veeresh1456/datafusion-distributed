@@ -44,6 +44,17 @@ pub struct TaskData {
 pub(super) struct TaskOutcomeTracker {
     first_error: OnceLock<Arc<DataFusionError>>,
     finished_partitions: AtomicUsize,
+    /// Partition streams that ended, failed or were dropped before their end.
+    closed_partitions: AtomicUsize,
+}
+
+/// A partition stream that is still open. Dropping it counts the partition as closed.
+struct OpenPartition(Arc<TaskOutcomeTracker>);
+
+impl Drop for OpenPartition {
+    fn drop(&mut self) {
+        self.0.closed_partitions.fetch_add(1, Ordering::Release);
+    }
 }
 
 impl TaskOutcomeTracker {
@@ -69,6 +80,27 @@ impl TaskOutcomeTracker {
                 DataFusionError::Shared(err)
             })
             .chain(end_marker.filter_map(future::ready))
+    }
+
+    /// Wraps a partition stream to count it as closed as soon as it ends or is dropped.
+    pub(super) fn track_open<T>(
+        self: &Arc<Self>,
+        stream: impl Stream<Item = T> + Send + 'static,
+    ) -> impl Stream<Item = T> + Send + 'static
+    where
+        T: Send + 'static,
+    {
+        let open = OpenPartition(Arc::clone(self));
+        let end_marker = stream::once(async move {
+            drop(open);
+            None
+        });
+        stream.chain(end_marker.filter_map(future::ready))
+    }
+
+    /// Whether all the `partition_count` partitions of a task were executed and are closed.
+    fn all_closed(&self, partition_count: usize) -> bool {
+        self.closed_partitions.load(Ordering::Acquire) == partition_count
     }
 
     /// Returns the outcome of a task whose final plan has `partition_count` partitions.
@@ -156,6 +188,18 @@ fn max_latency_metric(name: &'static str, value: &MaxLatencyMetric) -> Arc<Metri
 }
 
 impl TaskData {
+    /// Whether nothing is left to do for the task: all of its partition streams ended, failed or
+    /// were dropped. False while a partition was not executed yet.
+    pub(super) fn ended(&self) -> bool {
+        self.final_plan
+            .get()
+            .and_then(|plan| plan.as_ref().ok())
+            .is_some_and(|plan| {
+                let partition_count = plan.properties().partitioning.partition_count();
+                self.outcome_tracker.all_closed(partition_count)
+            })
+    }
+
     pub(crate) fn plan(&self, producer_head: ProducerHead) -> Result<Arc<dyn ExecutionPlan>> {
         let result = self.final_plan.get_or_init(|| {
             let producer_head =
@@ -171,5 +215,29 @@ impl TaskData {
             Ok(plan) => Ok(Arc::clone(plan)),
             Err(err) => Err(DataFusionError::Shared(Arc::clone(err))),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn partitions_are_closed_once_each_stream_ended_or_was_dropped() {
+        let tracker = Arc::new(TaskOutcomeTracker::default());
+
+        let read_whole = tracker.track_open(stream::iter([1, 2]));
+        assert_eq!(read_whole.collect::<Vec<_>>().await, [1, 2]);
+        assert!(tracker.all_closed(1));
+
+        // As the consumer does once a LIMIT is satisfied.
+        let mut cut_short = Box::pin(tracker.track_open(stream::iter([1, 2])));
+        assert_eq!(cut_short.next().await, Some(1));
+        assert!(!tracker.all_closed(2));
+        drop(cut_short);
+        assert!(tracker.all_closed(2));
+
+        // A third partition that nobody executed.
+        assert!(!tracker.all_closed(3));
     }
 }

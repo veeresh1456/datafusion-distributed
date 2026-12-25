@@ -114,7 +114,8 @@ that sample a task's counts: every 100 ms while the task's channel is open, and 
 coordinator closes it. The samples travel on the task's worker-to-coordinator channel whether or
 not metrics collection is enabled. A handler returns no metrics when nothing changed, and a
 periodic sample with none is not sent; the last sample always is, marked `finished`. Return
-totals, not deltas.
+totals, not deltas. `finished` comes with the end of the whole query: `TaskProgressEvent::ended`
+tells, while the query runs on, that every partition stream of the task ended or was dropped.
 
 `TaskProgressExt::with_distributed_task_report_handler` registers handlers on the coordinating
 session that receive, for each task, a `TaskReport`:

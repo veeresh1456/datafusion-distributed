@@ -196,7 +196,7 @@ impl Worker {
                     msg = stream.next() => msg,
                     _ = progress.tick() => {
                         if let Some(Ok(plan)) = task_data.final_plan.get() {
-                            progress.sample(plan);
+                            progress.sample(plan, task_data.ended());
                         }
                         continue;
                     }
@@ -278,8 +278,8 @@ impl Worker {
                 .take();
             // A task that never started executing reports its decoded plan's counts.
             match task_data.final_plan.get() {
-                Some(Ok(plan)) => progress.finish(plan).await,
-                _ => progress.finish(&task_data.base_plan).await,
+                Some(Ok(plan)) => progress.finish(plan, task_data.ended()).await,
+                _ => progress.finish(&task_data.base_plan, false).await,
             }
             if let Some(Ok(plan)) = task_data.final_plan.get() {
                 let task_data_metrics = &task_data.task_data_metrics;
