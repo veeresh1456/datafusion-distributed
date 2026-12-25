@@ -62,7 +62,7 @@ impl Worker {
             let stream = Box::pin(RecordBatchStreamAdapter::new(stream_schema, stream));
 
             let batches = ShuffleBatches::new(stream, bytes, batch_size, reservation.new_empty());
-            // Outside of the batches, so that the last rows they hold count as work left to do.
+            // Outside of the batches, so that the last rows they hold count as output left to give.
             let stream = outcome_tracker.track_open(batches.compacting());
             streams.push(Box::pin(RecordBatchStreamAdapter::new(plan.schema(), stream)) as _);
         }

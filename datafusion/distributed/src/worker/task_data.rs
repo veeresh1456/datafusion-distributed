@@ -98,8 +98,10 @@ impl TaskOutcomeTracker {
         stream.chain(end_marker.filter_map(future::ready))
     }
 
-    /// Whether all the `partition_count` partitions of a task were executed and are closed.
-    fn all_closed(&self, partition_count: usize) -> bool {
+    /// Whether a task whose final plan has `partition_count` partitions has no output left to give:
+    /// all of their streams ended, failed or were dropped. False while a partition was not
+    /// executed yet.
+    pub(super) fn all_closed(&self, partition_count: usize) -> bool {
         self.closed_partitions.load(Ordering::Acquire) == partition_count
     }
 
@@ -188,18 +190,6 @@ fn max_latency_metric(name: &'static str, value: &MaxLatencyMetric) -> Arc<Metri
 }
 
 impl TaskData {
-    /// Whether nothing is left to do for the task: all of its partition streams ended, failed or
-    /// were dropped. False while a partition was not executed yet.
-    pub(super) fn ended(&self) -> bool {
-        self.final_plan
-            .get()
-            .and_then(|plan| plan.as_ref().ok())
-            .is_some_and(|plan| {
-                let partition_count = plan.properties().partitioning.partition_count();
-                self.outcome_tracker.all_closed(partition_count)
-            })
-    }
-
     pub(crate) fn plan(&self, producer_head: ProducerHead) -> Result<Arc<dyn ExecutionPlan>> {
         let result = self.final_plan.get_or_init(|| {
             let producer_head =

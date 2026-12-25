@@ -196,7 +196,9 @@ impl Worker {
                     msg = stream.next() => msg,
                     _ = progress.tick() => {
                         if let Some(Ok(plan)) = task_data.final_plan.get() {
-                            progress.sample(plan, task_data.ended());
+                            let partition_count = plan.properties().partitioning.partition_count();
+                            let ended = task_data.outcome_tracker.all_closed(partition_count);
+                            progress.sample(plan, ended);
                         }
                         continue;
                     }
@@ -278,7 +280,11 @@ impl Worker {
                 .take();
             // A task that never started executing reports its decoded plan's counts.
             match task_data.final_plan.get() {
-                Some(Ok(plan)) => progress.finish(plan, task_data.ended()).await,
+                Some(Ok(plan)) => {
+                    let partition_count = plan.properties().partitioning.partition_count();
+                    let ended = task_data.outcome_tracker.all_closed(partition_count);
+                    progress.finish(plan, ended).await
+                }
                 _ => progress.finish(&task_data.base_plan, false).await,
             }
             if let Some(Ok(plan)) = task_data.final_plan.get() {

@@ -25,10 +25,12 @@ pub struct TaskProgressEvent<'a> {
     /// Whether this is the task's last sample, taken when the coordinator closes its channel,
     /// which is when the whole query ends.
     pub finished: bool,
-    /// Whether the task has nothing left to do: every partition stream ended, failed or was
-    /// dropped by its consumer, as when a `LIMIT` is satisfied. It is usually set in periodic
-    /// samples, as the rest of the query runs on, and stays set. False while a partition was not
-    /// executed yet, so a task with a partition that nobody reads never sets it.
+    /// Whether the task has no output left to give: every partition stream ended, failed or was
+    /// dropped by its consumer, as when a `LIMIT` is satisfied. Below a dropped stream, operators
+    /// with tasks of their own may still read and compute until the query ends, so the task's
+    /// counts may still change. It is usually set in periodic samples, as the rest of the query
+    /// runs on, and stays set. False while a partition was not executed yet, so a task with a
+    /// partition that nobody reads never sets it.
     pub ended: bool,
 }
 

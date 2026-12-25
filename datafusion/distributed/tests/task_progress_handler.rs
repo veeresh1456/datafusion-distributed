@@ -1,14 +1,19 @@
 #[cfg(all(feature = "integration", test))]
 mod tests {
+    use datafusion::arrow::array::{ArrayRef, Int32Array, RecordBatch};
     use datafusion::common::Result;
-    use datafusion::physical_plan::execute_stream;
+    use datafusion::common::runtime::SpawnedTask;
     use datafusion::physical_plan::metrics::{Count, Metric, MetricValue, MetricsSet};
+    use datafusion::physical_plan::{ExecutionPlanProperties, execute_stream};
     use datafusion_distributed::test_utils::in_memory_channel_resolver::start_configured_in_memory_context;
+    use datafusion_distributed::test_utils::mock_exec::MockExec;
     use datafusion_distributed::test_utils::parquet::register_parquet_tables;
+    use datafusion_distributed::test_utils::session_context::register_temp_parquet_table;
     use datafusion_distributed::{
-        DefaultSessionBuilder, DistributedExt, MappedWorkerSessionBuilderExt, TaskProgressEvent,
-        TaskProgressEventResponse, TaskProgressExt, TaskReport, TaskReportEvent, TaskReportHandler,
-        assert_snapshot,
+        DefaultSessionBuilder, DistributedExt, DistributedTaskContext,
+        MappedWorkerSessionBuilderExt, TaskProgressEvent, TaskProgressEventResponse,
+        TaskProgressExt, TaskReport, TaskReportEvent, TaskReportHandler, WorkerPlanRewriteEvent,
+        WorkerPlanRewriteEventResponse, assert_snapshot,
     };
     use futures::StreamExt;
     use std::borrow::Cow;
@@ -103,12 +108,12 @@ mod tests {
         Ok(())
     }
 
-    /// flights_1m is a single file, so tasks 1 and 2 are assigned no rows and end at once. Holding
-    /// the query's stream after one batch keeps task 0 running, and with it the query.
+    /// Task 0 waits at a gate that never opens, so tasks 1 and 2 end while the query runs on.
     #[tokio::test]
     async fn a_task_reports_its_end_while_the_query_runs_on() -> Result<(), Box<dyn Error>> {
         let session_builder = DefaultSessionBuilder.map(|builder| {
             Ok(builder
+                .with_distributed_worker_plan_rewrite_handler(hold_task_0)
                 .with_distributed_task_progress_handler(|ev: TaskProgressEvent<'_>| {
                     Ok(TaskProgressEventResponse::new(match ev.ended {
                         true => tasks_metric(ev.finished),
@@ -125,28 +130,37 @@ mod tests {
             .config_mut()
             .set_distributed_task_report_handler(reports.recorder());
         drop(config);
-        register_parquet_tables(&ctx).await?;
+        let ids = Arc::new(Int32Array::from_iter_values(0..100)) as ArrayRef;
+        let batch = RecordBatch::try_from_iter([("id", ids)])?;
+        register_temp_parquet_table("ids", batch.schema(), vec![batch], &ctx).await?;
 
-        let plan = ctx
-            .sql("SELECT * FROM flights_1m")
-            .await?
-            .create_physical_plan()
-            .await?;
-        let mut stream = execute_stream(plan, ctx.task_ctx())?;
-        stream.next().await.transpose()?;
+        let query = ctx.sql("SELECT id FROM ids").await?;
+        let _running = SpawnedTask::spawn(query.collect());
 
         let ended = |task: usize, lines: &str| {
             lines.contains(&format!(
                 "stage 1 task {task}: Opened, Progress finished=false"
             ))
         };
-        let running = reports
+        let lines = reports
             .wait_for(|lines| ended(1, lines) && ended(2, lines))
             .await;
-        assert!(!ended(0, &running), "{running}");
-        assert!(!running.contains("Closed"), "{running}");
-        drop(stream);
+        assert!(!ended(0, &lines), "{lines}");
+        assert!(!lines.contains("Closed"), "{lines}");
         Ok(())
+    }
+
+    /// Replaces the plan of task 0 by one whose partitions wait for ever.
+    fn hold_task_0(ev: WorkerPlanRewriteEvent<'_>) -> Result<WorkerPlanRewriteEventResponse> {
+        let task = ev.session_config.get_extension::<DistributedTaskContext>();
+        if task.is_none_or(|task| task.task_index != 0) {
+            return Ok(WorkerPlanRewriteEventResponse::new(ev.plan));
+        }
+        let partitions = ev.plan.output_partitioning().partition_count();
+        let data = (0..partitions).map(|_| vec![]).collect();
+        let held = MockExec::new_partitioned(data, ev.plan.schema())
+            .with_gate(Arc::default(), Arc::default());
+        Ok(WorkerPlanRewriteEventResponse::new(Arc::new(held)))
     }
 
     /// One Count, `last_samples`: 1 in a task's last sample, 0 before it.
