@@ -171,7 +171,8 @@ mod tests {
             .create_physical_plan()
             .await?;
         let batches = collect(Arc::clone(&plan), ctx.task_ctx()).await?;
-        assert_snapshot!(pretty_format_batches(&batches)?, @r"
+        let rows = pretty_format_batches(&batches)?;
+        assert_snapshot!(rows, @r"
 +----+
 | id |
 +----+
