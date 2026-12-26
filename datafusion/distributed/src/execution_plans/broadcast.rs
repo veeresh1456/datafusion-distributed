@@ -3,6 +3,7 @@ use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::runtime::SpawnedTask;
 use datafusion::common::tree_node::TreeNodeRecursion;
+use datafusion::common::utils::memory::RecordBatchMemoryTracker;
 use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
@@ -86,9 +87,49 @@ pub struct BroadcastExec {
     queues: Vec<OnceLockResult<StreamAndTask>>,
 }
 
-type BroadcastMessage =
-    std::result::Result<(RecordBatch, Arc<MemoryReservation>), Arc<DataFusionError>>;
+type BroadcastMessage = std::result::Result<Arc<HeldBatch>, Arc<DataFusionError>>;
 type StreamAndTask = (BroadcastReaders<BroadcastMessage>, Arc<SpawnedTask<()>>);
+
+/// What the queued batches of one input partition hold. Batches can be slices of one larger
+/// batch, and each keeps all of its buffers alive: a buffer is reserved once, until the last
+/// queued batch that uses it leaves.
+#[derive(Debug)]
+struct HeldMemory {
+    tracker: RecordBatchMemoryTracker,
+    reservation: MemoryReservation,
+}
+
+/// A queued batch, counted in its input partition's [HeldMemory] until it is dropped.
+#[derive(Debug)]
+struct HeldBatch {
+    batch: RecordBatch,
+    memory: Arc<Mutex<HeldMemory>>,
+}
+
+impl HeldBatch {
+    fn new(batch: RecordBatch, memory: &Arc<Mutex<HeldMemory>>) -> Self {
+        {
+            let mut memory = memory.lock().unwrap();
+            let bytes = memory.tracker.count_batch_with_array_overhead(&batch);
+            memory.reservation.grow(bytes);
+        }
+        Self {
+            batch,
+            memory: Arc::clone(memory),
+        }
+    }
+}
+
+impl Drop for HeldBatch {
+    fn drop(&mut self) {
+        // The batch is still alive here, as the tracker asks: it knows buffers by their address.
+        let mut memory = self.memory.lock().unwrap();
+        let bytes = memory
+            .tracker
+            .uncount_batch_with_array_overhead(&self.batch);
+        memory.reservation.shrink(bytes);
+    }
+}
 
 impl BroadcastExec {
     pub fn new(input: Arc<dyn ExecutionPlan>, consumer_task_count: usize) -> Self {
@@ -197,7 +238,11 @@ impl ExecutionPlan for BroadcastExec {
             let mut stream = input.execute(real_partition, context).map_err(Arc::new)?;
             let cancel = queue.shared.cancel.clone();
             let task = SpawnedTask::spawn(async move {
-                let mem_consumer = MemoryConsumer::new(format!("BroadcastExec[{real_partition}]"));
+                let memory = Arc::new(Mutex::new(HeldMemory {
+                    tracker: RecordBatchMemoryTracker::new(),
+                    reservation: MemoryConsumer::new(format!("BroadcastExec[{real_partition}]"))
+                        .register(&pool),
+                }));
 
                 loop {
                     let msg = tokio::select! {
@@ -207,9 +252,8 @@ impl ExecutionPlan for BroadcastExec {
                     let Some(msg) = msg else { break };
                     match msg {
                         Ok(record_batch) => {
-                            let reservation = mem_consumer.clone_with_new_id().register(&pool);
-                            reservation.grow(record_batch.get_array_memory_size());
-                            if !queue.push(Ok((record_batch, Arc::new(reservation)))) {
+                            let held = HeldBatch::new(record_batch, &memory);
+                            if !queue.push(Ok(Arc::new(held))) {
                                 // If there are no remaining readers, short-circuit.
                                 break;
                             }
@@ -232,7 +276,7 @@ impl ExecutionPlan for BroadcastExec {
             self.schema(),
             consumer
                 .map(|msg| match msg {
-                    Ok((batch, _reservation)) => Ok(batch),
+                    Ok(held) => Ok(held.batch.clone()),
                     Err(e) => Err(DataFusionError::Shared(e)),
                 })
                 .inspect(move |_| {
@@ -638,6 +682,7 @@ mod tests {
     use datafusion::arrow::array::Int32Array;
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
     use datafusion::arrow::record_batch::RecordBatch;
+    use datafusion::execution::memory_pool::{MemoryPool, UnboundedMemoryPool};
     use datafusion::prelude::SessionContext;
     use futures::StreamExt;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -1005,6 +1050,60 @@ mod tests {
         assert_int32_batch_values(&batches[1], &[1]);
         assert_int32_batch_values(&batches[2], &[2]);
 
+        Ok(())
+    }
+
+    /// `count` slices of one batch, which is returned too.
+    fn slices_of_one_batch(count: usize) -> (RecordBatch, Vec<RecordBatch>) {
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
+        let values = Int32Array::from_iter_values(0..count as i32 * 1024);
+        let whole = RecordBatch::try_new(schema, vec![Arc::new(values)]).expect("one column");
+        let slices = (0..count).map(|i| whole.slice(i * 1024, 1024)).collect();
+        (whole, slices)
+    }
+
+    #[test]
+    fn a_shared_buffer_is_reserved_until_its_last_batch_leaves() {
+        let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+        let memory = Arc::new(Mutex::new(HeldMemory {
+            tracker: RecordBatchMemoryTracker::new(),
+            reservation: MemoryConsumer::new("test").register(&pool),
+        }));
+        let (whole, slices) = slices_of_one_batch(16);
+        let whole = whole.get_array_memory_size();
+
+        let slices = slices.into_iter();
+        let mut held: VecDeque<_> = slices.map(|b| HeldBatch::new(b, &memory)).collect();
+        assert!((whole..2 * whole).contains(&pool.reserved()));
+        // They leave from the front, and the last one still keeps the buffer.
+        held.drain(..15);
+        assert_eq!(pool.reserved(), whole);
+        held.clear();
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    #[tokio::test]
+    async fn broadcast_exec_reserves_slices_of_one_batch_once() -> Result<()> {
+        let (whole, slices) = slices_of_one_batch(16);
+        let input = vec![slices.into_iter().map(Ok).collect()];
+        let input = Arc::new(MockExec::new_partitioned(input, whole.schema()));
+        let whole = whole.get_array_memory_size();
+        let broadcast = BroadcastExec::new(input, 2);
+        let task_ctx = SessionContext::new().task_ctx();
+        let pool = Arc::clone(task_ctx.memory_pool());
+
+        // One consumer reads everything while the other has read one batch.
+        let fast = broadcast.execute(0, Arc::clone(&task_ctx))?;
+        let mut slow = broadcast.execute(1, task_ctx)?;
+        let first = slow.next().await.transpose()?.expect("first batch");
+        assert_eq!(first.num_rows(), 1024);
+        let batches = datafusion::physical_plan::common::collect(fast).await?;
+        assert_eq!(batches.len(), 16);
+        assert!((whole..2 * whole).contains(&pool.reserved()));
+
+        let rest = datafusion::physical_plan::common::collect(slow).await?;
+        assert_eq!(rest.len(), 15);
+        assert_eq!(pool.reserved(), 0);
         Ok(())
     }
 }
